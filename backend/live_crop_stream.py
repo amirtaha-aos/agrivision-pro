@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from PIL import Image, UnidentifiedImageError
+from websockets.exceptions import ConnectionClosed
 
 from apple_fruit_tracking import FRUIT_CONFIRMATION_HITS, FruitTracker
 from live_crop_vision import TrackCounter, inspect_frame
@@ -194,19 +195,19 @@ def live_router(camera_frame):
                     if result['mode'] in ('apple', 'soy_seedlings'):
                         result.update(reference)
                     await socket.send_json(dict(result,type='frame',seconds=stamp))
-            except WebSocketDisconnect:
+            except (WebSocketDisconnect, ConnectionClosed):
                 return
             except (ValueError, HTTPException, RuntimeError, cv2.error, asyncio.TimeoutError) as exc:
                 message=getattr(exc,'detail',None) or str(exc) or 'Live stream timed out'
                 try:
                     await socket.send_json(dict(type='error',message=message))
-                except (WebSocketDisconnect,RuntimeError):
+                except (WebSocketDisconnect, ConnectionClosed, RuntimeError):
                     pass
             finally:
                 if playback:
                     playback.close()
                 try:
                     await socket.close()
-                except (WebSocketDisconnect,RuntimeError):
+                except (WebSocketDisconnect, ConnectionClosed, RuntimeError):
                     pass
     return router
