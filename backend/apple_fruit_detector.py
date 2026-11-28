@@ -43,7 +43,7 @@ def resize_frame(frame, max_side=MAX_SIDE):
     if max(height, width) <= max_side:
         return frame
     scale = max_side / max(height, width)
-    return cv2.resize(frame, (round(width * scale), round(height * scale)),
+    return cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))),
                       interpolation=cv2.INTER_AREA)
 
 
@@ -81,7 +81,7 @@ def decode_batch(logits, geometry, minimum_score):
 
 
 @torch.inference_mode()
-def predict_boxes(model, frame, score, device='cpu', *, max_side=MAX_SIDE):
+def predict_boxes(model, frame, score, device='cpu', *, max_side=MAX_SIDE, detail=False):
     """Return normalized xyxy boxes in the full original frame."""
     frame = resize_frame(frame, max_side)
     height, width = frame.shape[:2]
@@ -89,17 +89,34 @@ def predict_boxes(model, frame, score, device='cpu', *, max_side=MAX_SIDE):
     boxes, scores = [], []
     for start in range(0, len(tiles), 16):
         group = tiles[start:start+16]
-        logits, geometry = model(to_tensor([tile[0] for tile in group], device))
+        pixels = to_tensor([tile[0] for tile in group], device)
+        logits, geometry = model(pixels)
+        if detail:
+            # Mirror back into the original stride-four grid. The in-cell
+            # horizontal offset becomes 1 - sigmoid(dx), or sigmoid(-dx).
+            flipped_logits, flipped_geometry = model(pixels.flip((-1,)))
+            aligned = flipped_geometry.flip((-1,))
+            aligned[:, 0].neg_()
+            logits = (logits + flipped_logits.flip((-1,))) / 2
+            geometry = (geometry + aligned) / 2
         batches, decoded, confidence = decode_batch(logits, geometry, score)
-        for tile_index, box, conf in zip(batches, decoded, confidence):
-            _, x, y = group[tile_index]
-            x1, y1, x2, y2 = box + (x, y, x, y)
-            if not (0 <= (x1+x2)/2 < width and 0 <= (y1+y2)/2 < height):
-                continue
-            x1, x2 = np.clip((x1, x2), 0, width)
-            y1, y2 = np.clip((y1, y2), 0, height)
-            boxes.append([float(x1), float(y1), float(x2-x1), float(y2-y1)])
-            scores.append(float(conf))
+        if not len(batches):
+            continue
+        offsets = np.asarray([(x, y) for _, x, y in group])[batches]
+        centers = (decoded[:, :2] + decoded[:, 2:]) / 2
+        # Near internal tile edges the receptive field sees padding. An adjacent
+        # tile has at least 32 pixels of overlap. Keep real image edges eligible.
+        inner_start = (offsets > 0) & (centers < STRIDE)
+        inner_end = ((offsets + TILE_SIZE < (width, height))
+                     & (centers >= TILE_SIZE - STRIDE))
+        centers += offsets
+        valid = (~(inner_start | inner_end).any(axis=1)
+                 & (centers >= 0).all(axis=1) & (centers < (width, height)).all(axis=1))
+        corners = decoded[valid] + np.tile(offsets[valid], (1, 2))
+        corners = np.clip(corners, 0, (width, height, width, height))
+        corners[:, 2:] -= corners[:, :2]
+        boxes.extend(corners.tolist())
+        scores.extend(confidence[valid].tolist())
     kept = cv2.dnn.NMSBoxes(boxes, scores, 0, .30) if boxes else []
     return [(np.array((x, y, x+w, y+h)) / (width, height, width, height), scores[index])
             for index in np.asarray(kept, dtype=int).reshape(-1)[:600]
@@ -118,6 +135,6 @@ def load_detector(version=1):
     return model, float(checkpoint['score_threshold'])
 
 
-def orchard_detections(frame, version=1):
+def orchard_detections(frame, version=1, *, detail=False):
     model, threshold = load_detector(version)
-    return predict_boxes(model, frame, threshold)
+    return predict_boxes(model, frame, threshold, detail=detail)

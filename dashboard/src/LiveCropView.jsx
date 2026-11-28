@@ -140,7 +140,7 @@ export default function LiveCropView({ language = 'en', darkMode }) {
           timer = setTimeout(requestFrame, Math.max(0, 1000/6 - (performance.now()-lastSent)));
         } catch (err) { fail(err.message); }
       };
-      socket.onerror = () => fail('Connection to image processor (8001) failed.');
+      socket.onerror = () => fail('Connection to the image processor failed.');
       socket.onclose = () => { if (active()) setPhase(p => p === 'ended' || p === 'error' ? p : 'stopped'); };
     };
     prepare().catch(e => fail(e.message));
@@ -212,10 +212,10 @@ export default function LiveCropView({ language = 'en', darkMode }) {
             <option value="orchard">{t('AgriVision v1 · orchard detector','اگری‌ویژن نسخهٔ اول')}</option>
             <option value="orchard-v2">{t('AgriVision v2 · motion tracking','اگری‌ویژن نسخهٔ دوم · رهگیری حرکت')}</option>
           </select></label>}
-        {currentCrop === 'apple' && !plantView && detector === 'legacy' && <label className="grid text-sm gap-1">{t('Apple detection','تشخیص سیب')}
+        {currentCrop === 'apple' && !plantView && <label className="grid text-sm gap-1">{t('Apple detection','تشخیص سیب')}
           <select className={control} value={detail?'detail':'fast'} onChange={e=>{reset();setDetail(e.target.value==='detail');}}>
             <option value="fast">{t('Fast view','نمای سریع')}</option>
-            <option value="detail">{t('Small fruit · slower','جزئیات سیب‌های کوچک · کندتر')}</option>
+            <option value="detail">{t('Detailed inspection · slower','بازرسی دقیق‌تر · کندتر')}</option>
           </select></label>}
         {source !== 'sample' && plantView && currentCrop === 'soybean' && <label className="text-sm">
           <input type="checkbox" checked={verifiedAerial} onChange={e=>{reset();setVerifiedAerial(e.target.checked);}} />

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run the local dashboard and both APIs until Ctrl+C."""
+import argparse
 import os
 from pathlib import Path
 import shutil
@@ -12,29 +13,40 @@ import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent
-URL = 'http://localhost:3000'
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--port-offset', type=int, default=0, help='Add this offset to all three local ports')
+    parser.add_argument('--no-browser', action='store_true', help='Run without opening a browser window')
+    args = parser.parse_args()
+    if not 0 <= args.port_offset <= 65535 - 8001:
+        parser.error('port offset is outside the available TCP port range')
+    web_port = 3000 + args.port_offset
+    api_port = 8000 + args.port_offset
+    image_port = 8001 + args.port_offset
+    url = f'http://localhost:{web_port}'
     python = ROOT / 'backend/venv311/bin/python'
     npm = shutil.which('npm')
     if not python.exists() or not npm or not (ROOT / 'dashboard/node_modules').is_dir():
         print('Missing dependencies. Expected backend/venv311 and dashboard/node_modules, plus npm.', flush=True)
         return 1
     services = [
-        ('backend', 8000, ROOT / 'backend', [str(python), '-m', 'uvicorn', 'mavlink_api:app', '--host', '127.0.0.1', '--port', '8000'], '/docs'),
-        ('image-processor', 8001, ROOT / 'backend', [str(python), '-m', 'uvicorn', 'image_processor:app', '--host', '127.0.0.1', '--port', '8001'], '/api/camera/status'),
-        ('dashboard', 3000, ROOT / 'dashboard', [npm, 'start'], '/'),
+        ('backend', api_port, ROOT / 'backend', [str(python), '-m', 'uvicorn', 'mavlink_api:app', '--host', '127.0.0.1', '--port', str(api_port)], '/docs'),
+        ('image-processor', image_port, ROOT / 'backend', [str(python), '-m', 'uvicorn', 'image_processor:app', '--host', '127.0.0.1', '--port', str(image_port)], '/api/camera/status'),
+        ('dashboard', web_port, ROOT / 'dashboard', [npm, 'start'], '/'),
     ]
     for name, port, *_ in services:
         with socket.socket() as probe:
             if probe.connect_ex(('127.0.0.1', port)) == 0:
-                print(f'Port {port} is already in use. Stop the existing {name} terminal before starting again. Dashboard: {URL}', flush=True)
+                print(f'Port {port} is already in use. Stop the existing {name} terminal before starting again. Dashboard: {url}', flush=True)
                 return 1
     logs = ROOT / 'logs'
     logs.mkdir(exist_ok=True)
-    env = dict(os.environ, BROWSER='none', HOST='127.0.0.1', PORT='3000', PYTHONUNBUFFERED='1',
+    env = dict(os.environ, BROWSER='none', HOST='127.0.0.1', PORT=str(web_port), PYTHONUNBUFFERED='1',
                OMP_NUM_THREADS='3', MPLBACKEND=os.environ.get('MPLBACKEND', 'Agg'))
+    if args.port_offset:
+        env.update(REACT_APP_MAVLINK_PORT=str(api_port), REACT_APP_IMAGE_PORT=str(image_port))
     processes = []
     handles = []
 
@@ -69,9 +81,9 @@ def main():
             if time.monotonic() > deadline:
                 raise RuntimeError('Startup timed out for ' + ', '.join(pending))
             time.sleep(.5)
-        print(f'AgriVision is ready: {URL}\nBackend: http://127.0.0.1:8000\nImage processing: http://127.0.0.1:8001\nPress Ctrl+C to stop all three services.', flush=True)
-        if sys.platform == 'darwin':
-            subprocess.run(['/usr/bin/open', URL], check=False)
+        print(f'AgriVision is ready: {url}\nBackend: http://127.0.0.1:{api_port}\nImage processing: http://127.0.0.1:{image_port}\nPress Ctrl+C to stop all three services.', flush=True)
+        if sys.platform == 'darwin' and not args.no_browser:
+            subprocess.run(['/usr/bin/open', url], check=False)
         while True:
             for name, process in processes:
                 if process.poll() is not None:

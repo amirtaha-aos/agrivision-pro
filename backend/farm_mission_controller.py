@@ -15,14 +15,6 @@ import base64
 from io import BytesIO
 from PIL import Image
 
-try:
-    from ultralytics import YOLO
-    YOLO_AVAILABLE = True
-except ImportError:
-    YOLO_AVAILABLE = False
-    YOLO = None
-
-
 from aerial_orchard_observations import orchard_observations
 from survey_geometry import (EARTH_RADIUS_M, _clamp, _polygon_area, _route_distance, _rotate_point, _line_intervals_at_y, _centroid_latlon, _latlon_to_local, _local_to_latlon)
 
@@ -63,12 +55,11 @@ class FarmMissionController:
 
         # Load YOLO models
         self.detector = None
-        if YOLO_AVAILABLE:
+        model_path = Path(__file__).parent / "models" / f"{crop_type}_disease_detector.pt"
+        if model_path.is_file():
             try:
-                model_path = Path(__file__).parent / "models" / f"{crop_type}_disease_detector.pt"
-                if model_path.exists():
-                    self.detector = YOLO(str(model_path))
-                    print(f"✓ Loaded {crop_type} disease detector")
+                from ultralytics import YOLO
+                self.detector = YOLO(str(model_path))
             except Exception as e:
                 print(f"Warning: Could not load disease detector: {e}")
 

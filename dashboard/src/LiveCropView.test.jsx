@@ -34,12 +34,12 @@ test('shows a matching annotated frame and independent session count, and stops 
     render(<LiveCropView language="en" />);
     await screen.findByRole('option',{name:'Orchard'});
     fireEvent.change(screen.getByLabelText('Apple model'), {target:{value:'orchard'}});
-    expect(screen.queryByLabelText('Apple detection')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Apple detection'), {target:{value:'detail'}});
     fireEvent.click(screen.getByRole('button',{name:'Start inspection'}));
     await waitFor(()=>expect(sockets).toHaveLength(1));
     const socket = sockets[0];
     act(()=>{socket.onopen();socket.onmessage({data:JSON.stringify({type:'ready'})});});
-    expect(JSON.parse(socket.send.mock.calls[0][0]).detector).toBe('orchard');
+    expect(JSON.parse(socket.send.mock.calls[0][0])).toMatchObject({detector:'orchard', detail:true});
     expect(socket.send).toHaveBeenCalledWith('next');
     act(()=>socket.onmessage({data:JSON.stringify({
       type:'frame', mode:'apple', detector:'orchard', image:'AAAA', seconds:1, visible:1, reference_visible:3, reference_unique:5, total:7, width:100, height:80,

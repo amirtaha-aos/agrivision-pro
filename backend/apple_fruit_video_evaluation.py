@@ -141,7 +141,7 @@ def run_detections(items, video, models):
     return results
 
 
-def model_loader(path):
+def model_loader(path, *, detail=False):
     model = AppleFruitNet()
     state = torch.load(path, map_location='cpu', weights_only=True)
     model.load_state_dict(state['state_dict'])
@@ -149,7 +149,7 @@ def model_loader(path):
     threshold = state['score_threshold']
 
     def detect(frame):
-        return [dict(box=box.tolist(), confidence=score) for box, score in predict_boxes(model, frame, threshold)]
+        return [dict(box=box.tolist(), confidence=score) for box, score in predict_boxes(model, frame, threshold, detail=detail)]
 
     return detect
 
@@ -163,6 +163,7 @@ def main():
     parser.add_argument('--video', type=Path)
     parser.add_argument('--weights-v1', type=Path, required=True)
     parser.add_argument('--weights-v2', type=Path)
+    parser.add_argument('--detail', action='store_true', help='Also evaluate mirrored inference for the newest supplied orchard weights')
     parser.add_argument('--legacy', action='store_true')
     parser.add_argument('--compare-tracker-settings', action='store_true')
     parser.add_argument('--gap', type=int, default=15)
@@ -178,6 +179,9 @@ def main():
     models = {'orchard_v1': model_loader(args.weights_v1)}
     if args.weights_v2:
         models['orchard_v2'] = model_loader(args.weights_v2)
+    if args.detail:
+        name = 'orchard_v2_detail' if args.weights_v2 else 'orchard_v1_detail'
+        models[name] = model_loader(args.weights_v2 or args.weights_v1, detail=True)
     if args.legacy:
         models['legacy'] = apple_detections
     started = perf_counter()

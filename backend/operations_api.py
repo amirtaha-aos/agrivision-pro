@@ -15,7 +15,6 @@ from field_reporting import FieldReportRequest, field_report
 from battery_supervisor import BatteryAssessment, assess_battery
 from field_model import classify_frame
 from live_foliage import foliage_candidates
-from train_soybean_plot_count import estimate_seedling_plot
 from orthomosaic_report import ImageBounds, report_from_orthomosaic
 
 router=APIRouter(prefix='/api/operations',tags=['Field operations'])
@@ -108,11 +107,16 @@ async def battery(request:BatteryAssessment):
     except ValueError as exc:
         raise HTTPException(422,str(exc)) from exc
 
+def _count_seedling_plot(frame):
+    from train_soybean_plot_count import estimate_seedling_plot
+    return estimate_seedling_plot(frame)
+
+
 @router.post('/inspect')
 async def inspect(file:UploadFile=File(...),crop:str=Form('apple'),view:str=Form('canopy')):
     if view == 'seedling_plot' and crop == 'soybean':
         frame, _ = await decoded_image(file)
-        count = await asyncio.to_thread(estimate_seedling_plot, frame)
+        count = await asyncio.to_thread(_count_seedling_plot, frame)
         return dict(filename=file.filename, seedling_plot_count=count, field_validated=False)
     if crop not in ('apple','soybean') or view not in ('canopy','leaf'):
         raise HTTPException(422,'Choose apple/soybean and canopy/leaf')

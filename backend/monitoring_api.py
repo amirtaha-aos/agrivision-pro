@@ -32,6 +32,22 @@ def parse_context(raw):
         # Do not return raw request values or non-JSON ValueError objects.
         raise HTTPException(422, detail=json.loads(exc.json(include_input=False, include_context=False))) from exc
 
+def decode_upload_bytes(content):
+    if len(content) > MAX_IMAGE:
+        raise HTTPException(413, 'Image exceeds 24 MiB')
+    try:
+        with Image.open(BytesIO(content)) as header:
+            if header.width * header.height > 32000000:
+                raise HTTPException(413, 'Image exceeds 32 megapixels')
+            # EXIF orientation is applied by OpenCV's default colour decode.
+        frame = cv2.imdecode(np.frombuffer(content, np.uint8), cv2.IMREAD_COLOR)
+        if frame is None:
+            raise ValueError('Unreadable image')
+    except (ValueError, UnidentifiedImageError, OSError, cv2.error, Image.DecompressionBombError) as exc:
+        raise HTTPException(400, 'Unreadable or oversized image') from exc
+    return frame
+
+
 def make_monitoring_router(raw_camera_frame):
     router = APIRouter(prefix='/api/monitoring', tags=['Crop monitoring'])
 
@@ -61,18 +77,7 @@ def make_monitoring_router(raw_camera_frame):
     def image(file: UploadFile = File(...), context: str = Form(...)):
         ctx = parse_context(context)
         content = file.file.read(MAX_IMAGE + 1)
-        if len(content) > MAX_IMAGE:
-            raise HTTPException(413, 'Image exceeds 24 MiB')
-        try:
-            with Image.open(BytesIO(content)) as header:
-                if header.width * header.height > 32000000:
-                    raise HTTPException(413, 'Image exceeds 32 megapixels')
-                # EXIF orientation is applied by OpenCV's default colour decode.
-            frame = cv2.imdecode(np.frombuffer(content, np.uint8), cv2.IMREAD_COLOR)
-            if frame is None:
-                raise ValueError('Unreadable image')
-        except (ValueError, UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
-            raise HTTPException(400, 'Unreadable or oversized image') from exc
+        frame = decode_upload_bytes(content)
         return one_frame(frame, ctx, {'media_type': 'image', 'filename': file.filename})
 
     def one_frame(frame, ctx, source):

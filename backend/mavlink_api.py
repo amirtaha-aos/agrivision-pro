@@ -1752,11 +1752,13 @@ async def list_available_models():
     """
     from pathlib import Path
 
-    models_dir = Path('./models')
+    models_dir = Path(__file__).resolve().parent / 'models'
     available_models = []
 
     if models_dir.exists():
         for model_file in models_dir.glob('*.pt'):
+            if model_file.is_symlink() or not model_file.is_file():
+                continue
             size_mb = model_file.stat().st_size / (1024 * 1024)
 
             # Determine model type and description
@@ -1819,10 +1821,13 @@ async def select_model(model_id: str, crop_type: str = "apple"):
     if not crop_detector:
         raise HTTPException(status_code=503, detail="Crop detector not initialized")
 
-    models_dir = Path('./models')
+    models_dir = Path(__file__).resolve().parent / 'models'
+    if crop_type not in ('apple', 'soybean'):
+        raise HTTPException(422, 'Choose apple or soybean')
+    if Path(model_id).name != model_id or Path(model_id).suffix != '.pt':
+        raise HTTPException(422, 'Choose a checkpoint from the installed model list')
     model_path = models_dir / model_id
-
-    if not model_path.exists():
+    if model_path.is_symlink() or not model_path.is_file():
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
 
     try:

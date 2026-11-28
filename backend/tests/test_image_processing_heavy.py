@@ -174,10 +174,11 @@ class ImageProcessingHeavyTests(unittest.TestCase):
 
     def test_unified_processor_both_mode_returns_fusion_and_risk(self):
         processor = ImageProcessor()
-        processor.set_mode("both")
+        processor.set_mode("cv")
         image = synthetic_canopy(stress=0.45, necrosis=0.22, seed=17)
 
-        processed, results = processor.process_frame(image)
+        processed, results = processor.process_frame(image, mode="both")
+        self.assertEqual(processor.mode, "cv")
 
         self.assertEqual(processed.shape[0], image.shape[0])
         self.assertEqual(processed.shape[1], image.shape[1] * 2)

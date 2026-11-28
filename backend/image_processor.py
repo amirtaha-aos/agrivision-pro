@@ -6,7 +6,6 @@ For use with AgriVision Pro Dashboard and Pixhawk drone
 
 import cv2
 import numpy as np
-from ultralytics import YOLO
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, UploadFile, File, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -22,6 +21,7 @@ from pathlib import Path
 import threading
 import queue
 from io import BytesIO
+from monitoring_api import MAX_IMAGE, MAX_VIDEO, decode_upload_bytes, make_monitoring_router
 from vision_core import (
     FramePreprocessor,
     FrameQualityAnalyzer,
@@ -48,12 +48,7 @@ def _image_to_base64(frame: np.ndarray, quality: int = 88) -> str:
 
 
 async def _read_upload_image(file: UploadFile) -> np.ndarray:
-    contents = await file.read()
-    image_array = np.frombuffer(contents, np.uint8)
-    frame = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
-    if frame is None:
-        raise HTTPException(status_code=400, detail="Uploaded file is not a readable image")
-    return frame
+    return decode_upload_bytes(await file.read(MAX_IMAGE + 1))
 
 
 # =====================================================================
@@ -102,6 +97,7 @@ class YOLOAnalyzer:
         try:
             if Path(self.model_path).exists():
                 print(f"Loading YOLO model from {self.model_path}...")
+                from ultralytics import YOLO
                 self.model = YOLO(self.model_path)
                 self.enabled = True
                 self.domain_specific = True
@@ -1504,8 +1500,9 @@ class ImageProcessor:
         self.mode = mode
         print(f"Processing mode set to: {mode.upper()}")
     
-    def process_frame(self, frame):
-        """Process single frame based on mode"""
+    def process_frame(self, frame, *, mode=None):
+        """An upload may override the camera mode for this frame."""
+        mode = self.mode if mode is None else mode
         quality_metrics = self.quality.analyze(frame)
         enhanced_frame, preprocessing_metadata = self.preprocessor.enhance(frame)
         organ_frame, organ_results = self.plant_organs.analyze(
@@ -1513,7 +1510,7 @@ class ImageProcessor:
             quality_metrics=quality_metrics
         )
 
-        if self.mode == 'yolo':
+        if mode == 'yolo':
             yolo_frame, yolo_results = self.yolo.detect(enhanced_frame)
             yolo_frame = self._blend_organ_overlay(yolo_frame, organ_frame)
             return yolo_frame, {
@@ -1523,7 +1520,7 @@ class ImageProcessor:
                 'preprocessing': preprocessing_metadata,
                 'fusion': self._fuse_results(yolo_results, None, quality_metrics, organ_results)
             }
-        elif self.mode == 'cv':
+        elif mode == 'cv':
             cv_frame, cv_results = self.cv.analyze(
                 enhanced_frame,
                 quality_metrics=quality_metrics,
@@ -1537,7 +1534,7 @@ class ImageProcessor:
                 'preprocessing': preprocessing_metadata,
                 'fusion': self._fuse_results(None, cv_results, quality_metrics, organ_results)
             }
-        elif self.mode == 'both':
+        elif mode == 'both':
             yolo_frame, yolo_results = self.yolo.detect(enhanced_frame)
             cv_frame, cv_results = self.cv.analyze(
                 enhanced_frame,
@@ -1793,7 +1790,6 @@ class ImageProcessor:
 processor = ImageProcessor()
 
 # Isolated, crop-aware monitoring does not change the live detector's mode/stats.
-from monitoring_api import make_monitoring_router
 
 def _monitoring_camera_frame():
     if not processor.processing:
@@ -1984,16 +1980,11 @@ async def analyze_uploaded_image(
     if crop_type == "soybean":
         raise HTTPException(422, "Soybean requires /api/monitoring/image with crop=soybean. Legacy orchard scores are not applicable to soybean.")
     frame = await _read_upload_image(file)
-    old_mode = processor.mode
-    try:
-        processor.set_mode(mode)
-        annotated, results = processor.process_frame(frame)
-        aerial_annotated, aerial_results = _aerial_profile_result(frame, profile=aerial_profile)
-        if aerial_annotated is not None:
-            annotated = aerial_annotated
-        results["aerial_orchard"] = aerial_results
-    finally:
-        processor.set_mode(old_mode)
+    annotated, results = processor.process_frame(frame, mode=mode)
+    aerial_annotated, aerial_results = _aerial_profile_result(frame, profile=aerial_profile)
+    if aerial_annotated is not None:
+        annotated = aerial_annotated
+    results["aerial_orchard"] = aerial_results
 
     return {
         "status": "success",
@@ -2024,14 +2015,19 @@ async def analyze_uploaded_video(
         raise HTTPException(422, "Soybean requires /api/monitoring/video with crop=soybean. Legacy orchard scores are not applicable to soybean.")
     suffix = Path(file.filename or "upload.mp4").suffix or ".mp4"
     temp_path = None
-    old_mode = processor.mode
+    cap = None
     frame_summaries: List[Dict] = []
     preview_frames: List[Dict] = []
 
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             temp_path = tmp.name
-            tmp.write(await file.read())
+            size = 0
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_VIDEO:
+                    raise HTTPException(413, 'Video exceeds 512 MiB')
+                tmp.write(chunk)
 
         cap = cv2.VideoCapture(temp_path)
         if not cap.isOpened():
@@ -2039,7 +2035,6 @@ async def analyze_uploaded_video(
 
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         total_source_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        processor.set_mode(mode)
 
         frame_index = 0
         sampled = 0
@@ -2049,7 +2044,7 @@ async def analyze_uploaded_video(
                 break
 
             if frame_index % sample_every == 0:
-                annotated, results = processor.process_frame(frame)
+                annotated, results = processor.process_frame(frame, mode=mode)
                 aerial_annotated, aerial_results = _aerial_profile_result(frame, profile=aerial_profile)
                 if aerial_annotated is not None:
                     annotated = aerial_annotated
@@ -2077,9 +2072,9 @@ async def analyze_uploaded_video(
 
             frame_index += 1
 
-        cap.release()
     finally:
-        processor.set_mode(old_mode)
+        if cap is not None:
+            cap.release()
         if temp_path and os.path.exists(temp_path):
             os.unlink(temp_path)
 
@@ -2276,7 +2271,6 @@ async def get_test_samples():
 @app.get("/api/test-samples/run")
 async def run_test_samples(mode: Literal["yolo", "cv", "both"] = "both"):
     """Run the unified processor against all real PlantVillage test photos."""
-    old_mode = processor.mode
     results = []
     real_specs = _real_test_sample_specs()
     if not real_specs:
@@ -2285,24 +2279,20 @@ async def run_test_samples(mode: Literal["yolo", "cv", "both"] = "both"):
             detail="No real PlantVillage test assets found in backend/test_assets/real_plantvillage"
         )
 
-    try:
-        processor.set_mode(mode)
-        for spec in real_specs:
-            frame = _load_real_sample_frame(spec)
-            annotated, analysis = processor.process_frame(frame)
-            results.append({
-                "id": spec["id"],
-                "name": spec["name"],
-                "dataset_label": spec["dataset_label"],
-                "expected": spec["expected"],
-                "source_dataset": spec["source_dataset"],
-                "source_url": spec["source_url"],
-                "original": _image_to_base64(frame, quality=80),
-                "visualization": _image_to_base64(annotated, quality=82),
-                "results": analysis
-            })
-    finally:
-        processor.set_mode(old_mode)
+    for spec in real_specs:
+        frame = _load_real_sample_frame(spec)
+        annotated, analysis = processor.process_frame(frame, mode=mode)
+        results.append({
+            "id": spec["id"],
+            "name": spec["name"],
+            "dataset_label": spec["dataset_label"],
+            "expected": spec["expected"],
+            "source_dataset": spec["source_dataset"],
+            "source_url": spec["source_url"],
+            "original": _image_to_base64(frame, quality=80),
+            "visualization": _image_to_base64(annotated, quality=82),
+            "results": analysis
+        })
 
     return {
         "status": "success",

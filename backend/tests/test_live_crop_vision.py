@@ -94,7 +94,7 @@ class LiveCropTests(unittest.TestCase):
         frame = np.random.default_rng(4).integers(45,200,(160,240,3),dtype=np.uint8)
         tracks = TrackCounter()
         with patch('live_crop_vision.orchard_fruit_detections') as orchard, patch('live_crop_vision.apple_detections') as legacy:
-            orchard.side_effect = lambda *_: [dict(box=[.2,.2,.5,.5])]
+            orchard.side_effect = lambda *_, **kwargs: [dict(box=[.2,.2,.5,.5])]
             result = render(frame, 'apple', 'crop', tracks, False, detector='orchard')
             self.assertEqual((result['detector'], result['visible'], result['total']), ('orchard', 1, 0))
             followed = render(frame, 'apple', 'crop', tracks, False, detector='orchard')
@@ -105,8 +105,9 @@ class LiveCropTests(unittest.TestCase):
         frame = np.random.default_rng(8).integers(45,200,(160,240,3),dtype=np.uint8)
         tracker = FruitTracker()
         with patch('live_crop_vision.orchard_fruit_detections') as orchard:
-            orchard.side_effect = lambda *_: [dict(box=[.2,.2,.5,.5])]
+            orchard.side_effect = lambda *_, **kwargs: [dict(box=[.2,.2,.5,.5])]
             for _ in range(3):
-                data = render(frame, 'apple', 'crop', tracker, False, detector='orchard-v2')
+                data = render(frame, 'apple', 'crop', tracker, True, detector='orchard-v2')
             self.assertEqual((data['detector'], data['visible'], data['total']), ('orchard-v2', 1, 1))
             self.assertEqual(orchard.call_args.args[1], 2)
+            self.assertTrue(orchard.call_args.kwargs['detail'])

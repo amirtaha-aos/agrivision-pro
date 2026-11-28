@@ -89,19 +89,8 @@ def install_ultralytics():
     import subprocess
 
     try:
-        # Try installing a specific stable version
-        subprocess.check_call([
-            sys.executable, "-m", "pip", "install",
-            "ultralytics==8.0.200",
-            "--no-deps"
-        ])
-
-        # Install required dependencies
-        subprocess.check_call([
-            sys.executable, "-m", "pip", "install",
-            "torch", "torchvision",
-            "--index-url", "https://download.pytorch.org/whl/cpu"
-        ])
+        requirements = Path(__file__).with_name("requirements.txt")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", str(requirements)])
 
         print("✓ Ultralytics installed successfully")
         return True

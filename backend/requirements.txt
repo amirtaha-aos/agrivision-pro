@@ -1,8 +1,11 @@
 fastapi==0.104.1
 uvicorn[standard]==0.24.0
 pymavlink==2.4.41
+pyserial==3.5
 opencv-python==4.8.1.78
-ultralytics==8.0.206
+ultralytics==8.3.230
+torch>=2.2
+torchvision>=0.17
 numpy>=1.24.3,<2
 websockets==12.0
 python-multipart==0.0.6

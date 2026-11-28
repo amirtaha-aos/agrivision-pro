@@ -76,12 +76,12 @@ def apple_detections(frame, detailed=False):
     return detections
 
 
-def orchard_fruit_detections(frame, version=1):
+def orchard_fruit_detections(frame, version=1, *, detail=False):
     from apple_fruit_detector import orchard_detections
 
     height, width = frame.shape[:2]
     objects = []
-    for box, score in orchard_detections(frame, version):
+    for box, score in orchard_detections(frame, version, detail=detail):
         x1, y1, x2, y2 = np.rint(box * (width, height, width, height)).astype(int)
         objects.append(dict(box=box.tolist(), confidence=round(score, 3),
                             appearance=apple_surface(frame[y1:y2, x1:x2])))
@@ -230,9 +230,9 @@ def inspect_frame(frame, crop, view, tracks, detailed=False, aerial_confirmed=Fa
         objects = foliage_candidates(frame, mode == 'tree_crowns')
     elif mode == 'apple':
         if detector == 'orchard-v2':
-            objects = orchard_fruit_detections(frame, 2)
+            objects = orchard_fruit_detections(frame, 2, detail=detailed)
         elif detector == 'orchard':
-            objects = orchard_fruit_detections(frame)
+            objects = orchard_fruit_detections(frame, detail=detailed)
         else:
             objects = apple_detections(frame, detailed)
     else:

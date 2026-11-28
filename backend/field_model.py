@@ -5,9 +5,6 @@ import threading
 import cv2
 import numpy as np
 from PIL import Image
-import torch
-from torch import nn
-from torchvision import models,transforms
 
 _lock=threading.Lock()
 _loaded=None
@@ -26,6 +23,10 @@ def classify_frame(frame,domain):
     gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
     if np.std(gray)<10 or cv2.Laplacian(gray,cv2.CV_32F).var()<12:
         return dict(status='insufficient_detail',field_validated=False)
+    import torch
+    from torch import nn
+    from torchvision import models,transforms
+
     with _lock:
         version=path.stat().st_mtime_ns
         if version!=_version:

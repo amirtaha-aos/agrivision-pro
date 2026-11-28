@@ -7,13 +7,6 @@ Generates health maps and 2D contours of damaged areas
 
 import cv2
 import numpy as np
-try:
-    from ultralytics import YOLO
-    YOLO_AVAILABLE = True
-except ImportError:
-    print("Warning: ultralytics not installed. Crop health detection disabled.")
-    YOLO_AVAILABLE = False
-    YOLO = None
 from PIL import Image
 import json
 from typing import Dict, List, Tuple, Optional
@@ -109,12 +102,13 @@ class CropHealthDetector:
             'soybean': model_dir / 'soybean_disease_detector.pt'
         }
 
-        if not YOLO_AVAILABLE:
-            print("⚠️ YOLO runtime unavailable. Crop health detector will use CV fallback only.")
-            return
-
         for crop_type, model_path in model_paths.items():
             if model_path.exists():
+                try:
+                    from ultralytics import YOLO
+                except ImportError:
+                    print(f"YOLO unavailable for {crop_type}. Using CV stress analysis.")
+                    continue
                 self.models[crop_type] = YOLO(str(model_path))
                 self.model_metadata[crop_type] = {
                     'loaded': True,
@@ -147,8 +141,7 @@ class CropHealthDetector:
         if crop_type not in self.models:
             raise ValueError(f"Unsupported crop type: {crop_type}")
 
-        if not YOLO_AVAILABLE:
-            raise RuntimeError("YOLO not available")
+        from ultralytics import YOLO
 
         # Load the new model
         self.models[crop_type] = YOLO(model_path)

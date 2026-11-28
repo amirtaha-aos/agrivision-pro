@@ -37,6 +37,10 @@ npm ci --prefix dashboard
 python3.11 start.py
 ```
 
+On an Apple Silicon Mac, use a native arm64 Python 3.11 when creating the virtual environment. Check with `python3.11 -c "import platform; print(platform.machine())"`. With Homebrew the native interpreter is usually `/opt/homebrew/bin/python3.11`.
+
+For a second checkout on the same machine, `python3.11 start.py --port-offset 100 --no-browser` starts its dashboard on port 3100 and its APIs on 8100 and 8101. The launcher configures the frontend for that set of ports.
+
 On macOS and Linux, the launcher starts all three services and stops them with Ctrl+C.
 
 | Service | Local URL |
