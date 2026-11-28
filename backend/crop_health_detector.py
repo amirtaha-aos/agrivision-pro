@@ -1,6 +1,7 @@
 """
 Crop Health Detection System
-Detects diseases in apple and soybean crops using YOLOv8
+Detects diseases in apple and soybean crops using custom YOLOv8 models
+Falls back to honest CV stress analysis when domain-specific models are unavailable
 Generates health maps and 2D contours of damaged areas
 """
 
@@ -15,8 +16,17 @@ except ImportError:
     YOLO = None
 from PIL import Image
 import json
-from typing import Dict, List, Tuple
+from typing import Dict, List, Tuple, Optional
 from pathlib import Path
+from vision_core import (
+    FramePreprocessor,
+    FrameQualityAnalyzer,
+    VegetationStressSegmenter,
+    _clamp,
+    _normalize_uint8,
+    _compute_excess_green,
+    _clean_mask,
+)
 
 
 class CropHealthDetector:
@@ -26,9 +36,26 @@ class CropHealthDetector:
 
     def __init__(self):
         """Initialize crop health detector with pre-trained models"""
+        self.preprocessor = FramePreprocessor()
+        self.quality_analyzer = FrameQualityAnalyzer()
+        self.segmenter = VegetationStressSegmenter()
         self.models = {
             'apple': None,
             'soybean': None
+        }
+        self.model_metadata = {
+            'apple': {
+                'loaded': False,
+                'domain_specific': False,
+                'engine': 'cv_fallback',
+                'model_path': None
+            },
+            'soybean': {
+                'loaded': False,
+                'domain_specific': False,
+                'engine': 'cv_fallback',
+                'model_path': None
+            }
         }
 
         # Disease classes for each crop type
@@ -65,56 +92,49 @@ class CropHealthDetector:
         Returns:
             Preprocessed image
         """
-        # Apply CLAHE (Contrast Limited Adaptive Histogram Equalization)
-        # This improves local contrast and enhances disease visibility
-        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
-        l, a, b = cv2.split(lab)
+        enhanced, _ = self.preprocessor.enhance(image)
+        return enhanced
 
-        # Apply CLAHE to L channel
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        l = clahe.apply(l)
-
-        # Merge channels back
-        enhanced = cv2.merge([l, a, b])
-        enhanced = cv2.cvtColor(enhanced, cv2.COLOR_LAB2BGR)
-
-        # Denoise while preserving edges (helps YOLO focus on actual patterns)
-        denoised = cv2.fastNlMeansDenoisingColored(enhanced, None, 10, 10, 7, 21)
-
-        # Slight sharpening to enhance disease edges
-        kernel = np.array([[-1,-1,-1],
-                          [-1, 9,-1],
-                          [-1,-1,-1]])
-        sharpened = cv2.filter2D(denoised, -1, kernel)
-
-        # Blend original with sharpened (50% mix to avoid over-sharpening)
-        result = cv2.addWeighted(denoised, 0.7, sharpened, 0.3, 0)
-
-        return result
+    def _analyze_quality(self, image: np.ndarray) -> Dict:
+        """Estimate how trustworthy this frame is for agronomic inference."""
+        return self.quality_analyzer.analyze(image)
 
     def _load_models(self):
         """Load YOLOv8 models for each crop type"""
         model_dir = Path(__file__).parent / 'models'
         model_dir.mkdir(exist_ok=True)
 
-        # Check if custom models exist, otherwise use base YOLOv8
-        apple_model_path = model_dir / 'apple_disease_detector.pt'
-        soybean_model_path = model_dir / 'soybean_disease_detector.pt'
+        model_paths = {
+            'apple': model_dir / 'apple_disease_detector.pt',
+            'soybean': model_dir / 'soybean_disease_detector.pt'
+        }
 
-        if apple_model_path.exists():
-            self.models['apple'] = YOLO(str(apple_model_path))
-        else:
-            # Use YOLOv8x (extra large) for MAXIMUM ACCURACY instead of nano
-            # YOLOv8x is significantly more accurate than YOLOv8n
-            self.models['apple'] = YOLO('yolov8x.pt')
-            print("⚠️ Apple model not found. Using YOLOv8x (high accuracy). Train custom model for domain-specific results.")
+        if not YOLO_AVAILABLE:
+            print("⚠️ YOLO runtime unavailable. Crop health detector will use CV fallback only.")
+            return
 
-        if soybean_model_path.exists():
-            self.models['soybean'] = YOLO(str(soybean_model_path))
-        else:
-            # Use YOLOv8x (extra large) for MAXIMUM ACCURACY
-            self.models['soybean'] = YOLO('yolov8x.pt')
-            print("⚠️ Soybean model not found. Using YOLOv8x (high accuracy). Train custom model for domain-specific results.")
+        for crop_type, model_path in model_paths.items():
+            if model_path.exists():
+                self.models[crop_type] = YOLO(str(model_path))
+                self.model_metadata[crop_type] = {
+                    'loaded': True,
+                    'domain_specific': True,
+                    'engine': 'custom_yolo',
+                    'model_path': str(model_path)
+                }
+                print(f"✓ Loaded custom {crop_type} detector: {model_path.name}")
+            else:
+                self.models[crop_type] = None
+                self.model_metadata[crop_type] = {
+                    'loaded': False,
+                    'domain_specific': False,
+                    'engine': 'cv_fallback',
+                    'model_path': None
+                }
+                print(
+                    f"⚠️ {crop_type.title()} model not found. "
+                    "Using honest CV stress analysis instead of generic COCO detections."
+                )
 
     def load_model(self, crop_type: str, model_path: str):
         """
@@ -132,6 +152,12 @@ class CropHealthDetector:
 
         # Load the new model
         self.models[crop_type] = YOLO(model_path)
+        self.model_metadata[crop_type] = {
+            'loaded': True,
+            'domain_specific': True,
+            'engine': 'custom_yolo',
+            'model_path': model_path
+        }
         print(f"✓ Loaded model for {crop_type}: {model_path}")
 
     def detect_diseases(self, image: np.ndarray, crop_type: str, confidence_threshold: float = 0.65, use_preprocessing: bool = True) -> Dict:
@@ -151,31 +177,33 @@ class CropHealthDetector:
             raise ValueError(f"Unsupported crop type: {crop_type}")
 
         model = self.models[crop_type]
+        model_info = self.model_metadata[crop_type]
 
-        # Apply preprocessing for enhanced detection
-        if use_preprocessing:
-            processed_image = self._preprocess_image(image)
-        else:
-            processed_image = image
+        processed_image = self._preprocess_image(image) if use_preprocessing else image.copy()
+        quality_metrics = self._analyze_quality(processed_image)
 
-        # High-accuracy detection with advanced parameters
-        # - conf: Higher threshold (0.65) filters low-confidence false positives
-        # - iou: Stricter IoU threshold (0.5) for better non-maximum suppression
-        # - agnostic_nms: False for class-specific NMS (more accurate for multi-class)
-        # - max_det: Limit detections to avoid noise
-        # - imgsz: Larger image size for better small object detection
+        if model is None:
+            return self._fallback_detect(
+                processed_image,
+                crop_type=crop_type,
+                quality_metrics=quality_metrics,
+                preprocessing_applied=use_preprocessing
+            )
+
         results = model(
             processed_image,
             conf=confidence_threshold,
             iou=0.5,
             agnostic_nms=False,
             max_det=300,
-            imgsz=1280,  # Larger than default 640 for better accuracy
+            imgsz=1280,
             verbose=False
         )
 
         detections = []
         disease_counts = {}
+        frame_area = processed_image.shape[0] * processed_image.shape[1]
+        affected_area = 0.0
 
         for result in results:
             boxes = result.boxes
@@ -183,28 +211,65 @@ class CropHealthDetector:
                 cls_id = int(box.cls[0])
                 confidence = float(box.conf[0])
                 bbox = box.xyxy[0].cpu().numpy()
+                x1, y1, x2, y2 = map(int, bbox.tolist())
+                area = max(1, (x2 - x1) * (y2 - y1))
+                if area < frame_area * 0.0005 or area > frame_area * 0.6:
+                    continue
 
-                # Get disease name (or use index if custom model not loaded)
                 if cls_id < len(self.disease_classes[crop_type]):
                     disease_name = self.disease_classes[crop_type][cls_id]
                 else:
                     disease_name = f"class_{cls_id}"
 
+                is_healthy = disease_name == 'healthy'
                 detection = {
                     'disease': disease_name,
                     'confidence': confidence,
-                    'bbox': bbox.tolist(),
-                    'is_healthy': disease_name == 'healthy'
+                    'bbox': [x1, y1, x2, y2],
+                    'is_healthy': is_healthy,
+                    'source': 'custom_model'
                 }
                 detections.append(detection)
 
-                # Count diseases
                 disease_counts[disease_name] = disease_counts.get(disease_name, 0) + 1
+                if not is_healthy:
+                    affected_area += area
 
-        # Calculate health score
         total_detections = len(detections)
         healthy_count = disease_counts.get('healthy', 0)
-        health_percentage = (healthy_count / total_detections * 100) if total_detections > 0 else 100
+        quality_penalty = max(0.0, 55.0 - quality_metrics['quality_score']) * 0.35
+        disease_coverage_pct = (affected_area / max(frame_area, 1)) * 100.0
+        disease_risk_score = self._calculate_disease_risk_score(
+            disease_coverage_pct=disease_coverage_pct,
+            affected_canopy_pct=disease_coverage_pct,
+            severe_hotspots=sum(1 for d in detections if not d.get('is_healthy') and d.get('confidence', 0) >= 0.75),
+            total_hotspots=sum(1 for d in detections if not d.get('is_healthy')),
+            quality_score=quality_metrics['quality_score']
+        )
+        if total_detections > 0:
+            health_percentage = (
+                (healthy_count / total_detections) * 100.0
+            ) - (disease_coverage_pct * 0.35) - quality_penalty
+        else:
+            health_percentage = 100.0 - quality_penalty
+
+        health_percentage = _clamp(float(health_percentage), 0.0, 100.0)
+        analysis_confidence = _clamp(
+            0.65 * quality_metrics['quality_score'] +
+            0.35 * (92.0 if detections else 76.0),
+            0.0,
+            100.0
+        )
+
+        warnings: List[str] = []
+        if quality_metrics['quality_score'] < 50:
+            warnings.append("Frame quality is limiting disease confidence; reacquire a sharper or better exposed image.")
+        yield_risk_score = self._estimate_yield_risk(
+            health_percentage=health_percentage,
+            disease_risk_score=disease_risk_score,
+            vegetation_percentage=100.0,
+            confidence=analysis_confidence
+        )
 
         return {
             'crop_type': crop_type,
@@ -212,8 +277,223 @@ class CropHealthDetector:
             'disease_counts': disease_counts,
             'total_detections': total_detections,
             'health_percentage': health_percentage,
-            'status': self._get_health_status(health_percentage)
+            'status': self._get_health_status(health_percentage),
+            'analysis_confidence': round(float(analysis_confidence), 2),
+            'quality_metrics': quality_metrics,
+            'model_source': model_info['model_path'] or 'custom_yolo',
+            'domain_specific': model_info['domain_specific'],
+            'engine': model_info['engine'],
+            'fallback_used': False,
+            'preprocessing_applied': use_preprocessing,
+            'warnings': warnings,
+            'area_metrics': {
+                'disease_coverage_percentage': round(float(disease_coverage_pct), 2)
+            },
+            'agronomic_risk': {
+                'disease_risk_score': round(float(disease_risk_score), 2),
+                'disease_risk_level': self._classify_risk(disease_risk_score),
+                'yield_risk_score': round(float(yield_risk_score), 2),
+                'yield_risk_level': self._classify_risk(yield_risk_score)
+            }
         }
+
+    def _fallback_detect(
+        self,
+        image: np.ndarray,
+        crop_type: str,
+        quality_metrics: Dict,
+        preprocessing_applied: bool
+    ) -> Dict:
+        """Region-based stress analysis when no crop-specific model is available."""
+        segmentation = self.segmenter.segment(image)
+        plant_support_mask = segmentation["vegetation_mask"]
+        stressed_mask = segmentation["stressed_mask"]
+        necrotic_mask = segmentation["necrotic_mask"]
+        healthy_mask = segmentation["healthy_mask"]
+        hotspots = segmentation["hotspots"]
+        segment_metrics = segmentation["metrics"]
+
+        total_pixels = image.shape[0] * image.shape[1]
+        vegetation_pixels = int(np.sum(plant_support_mask > 0))
+        vegetation_pct = float(segment_metrics["vegetation_percentage"])
+        stressed_pct = float(segment_metrics["stressed_coverage_percentage"])
+        necrotic_pct = float(segment_metrics["necrotic_coverage_percentage"])
+        stressed_in_canopy = float(segment_metrics["stressed_canopy_percentage"])
+        necrotic_in_canopy = float(segment_metrics["necrotic_canopy_percentage"])
+        healthy_canopy = float(segment_metrics["healthy_canopy_percentage"])
+
+        hotspot_mask = cv2.bitwise_or(stressed_mask, necrotic_mask)
+
+        detections: List[Dict] = []
+        disease_counts: Dict[str, int] = {}
+        warnings: List[str] = []
+        frame_area = total_pixels
+        severe_hotspots = 0
+
+        for hotspot in hotspots:
+            x1, y1, x2, y2 = hotspot["bbox"]
+            area = float(hotspot.get("area", 0.0))
+            necrotic_ratio = float(hotspot.get("necrotic_ratio", 0.0))
+            disease_name = 'necrotic_region' if necrotic_ratio > 0.18 else 'stress_region'
+            confidence = _clamp(
+                0.42 + (area / max(frame_area * 0.08, 1.0)) + (necrotic_ratio * 0.18),
+                0.42,
+                0.89
+            )
+            severity = hotspot.get("severity", "mild")
+            if severity == 'severe':
+                severe_hotspots += 1
+
+            detections.append({
+                'disease': disease_name,
+                'confidence': round(float(confidence), 3),
+                'bbox': [int(x1), int(y1), int(x2), int(y2)],
+                'is_healthy': False,
+                'source': 'cv_fallback',
+                'severity': severity
+            })
+            disease_counts[disease_name] = disease_counts.get(disease_name, 0) + 1
+
+        if vegetation_pct < 8:
+            warnings.append("Very little vegetation was visible in the frame; health percentages are low confidence.")
+        if quality_metrics['quality_score'] < 50:
+            warnings.append("Frame quality is limiting fallback stress analysis; reacquire a sharper or better exposed image.")
+
+        if vegetation_pct < 2:
+            warnings.append("No reliable plant material was detected; results are not agronomically meaningful.")
+            return {
+                'crop_type': crop_type,
+                'detections': [],
+                'disease_counts': {},
+                'total_detections': 0,
+                'health_percentage': 0.0,
+                'status': 'No plant material detected',
+                'analysis_confidence': 0.0,
+                'quality_metrics': quality_metrics,
+                'model_source': 'cv_fallback',
+                'domain_specific': False,
+                'engine': 'cv_fallback',
+                'fallback_used': True,
+                'fallback_strategy': 'no_plant_material_guard',
+                'preprocessing_applied': preprocessing_applied,
+                'warnings': warnings,
+                'area_metrics': {
+                    'vegetation_percentage': round(float(vegetation_pct), 2),
+                    'stressed_coverage_percentage': round(float(stressed_pct), 2),
+                    'necrotic_coverage_percentage': round(float(necrotic_pct), 2),
+                    'healthy_canopy_percentage': 0.0
+                },
+                'agronomic_risk': {
+                    'disease_risk_score': 0.0,
+                    'disease_risk_level': 'Unknown',
+                    'yield_risk_score': 0.0,
+                    'yield_risk_level': 'Unknown'
+                }
+            }
+
+        hotspot_penalty = min(len(detections) * 2.8 + severe_hotspots * 4.5, 45.0)
+        health_percentage = _clamp(
+            healthy_canopy -
+            (necrotic_in_canopy * 0.65) -
+            (stressed_in_canopy * 0.18) +
+            (quality_metrics['quality_score'] * 0.12) -
+            hotspot_penalty,
+            0.0,
+            100.0
+        )
+        analysis_confidence = _clamp(
+            0.55 * quality_metrics['quality_score'] +
+            0.25 * _clamp(vegetation_pct * 2.2, 0.0, 100.0) +
+            0.20 * (78.0 if detections else 62.0),
+            0.0,
+            100.0
+        )
+
+        if vegetation_pct < 8:
+            health_percentage = min(health_percentage, 55.0)
+            analysis_confidence = min(analysis_confidence, 45.0)
+
+        disease_risk_score = self._calculate_disease_risk_score(
+            disease_coverage_pct=stressed_pct + necrotic_pct,
+            affected_canopy_pct=stressed_in_canopy + necrotic_in_canopy,
+            severe_hotspots=severe_hotspots,
+            total_hotspots=len(detections),
+            quality_score=quality_metrics['quality_score']
+        )
+        yield_risk_score = self._estimate_yield_risk(
+            health_percentage=health_percentage,
+            disease_risk_score=disease_risk_score,
+            vegetation_percentage=vegetation_pct,
+            confidence=analysis_confidence
+        )
+
+        return {
+            'crop_type': crop_type,
+            'detections': detections,
+            'disease_counts': disease_counts,
+            'total_detections': len(detections),
+            'health_percentage': round(float(health_percentage), 2),
+            'status': self._get_health_status(health_percentage),
+            'analysis_confidence': round(float(analysis_confidence), 2),
+            'quality_metrics': quality_metrics,
+            'model_source': 'cv_fallback',
+            'domain_specific': False,
+            'engine': 'cv_fallback',
+            'fallback_used': True,
+            'fallback_strategy': 'stress_region_proposals',
+            'preprocessing_applied': preprocessing_applied,
+            'warnings': warnings,
+            'area_metrics': {
+                'vegetation_percentage': round(float(vegetation_pct), 2),
+                'stressed_coverage_percentage': round(float(stressed_pct), 2),
+                'necrotic_coverage_percentage': round(float(necrotic_pct), 2),
+                'healthy_canopy_percentage': round(float(healthy_canopy), 2),
+                'hotspot_penalty': round(float(hotspot_penalty), 2)
+            },
+            'agronomic_risk': {
+                'disease_risk_score': round(float(disease_risk_score), 2),
+                'disease_risk_level': self._classify_risk(disease_risk_score),
+                'yield_risk_score': round(float(yield_risk_score), 2),
+                'yield_risk_level': self._classify_risk(yield_risk_score)
+            }
+        }
+
+    def _calculate_disease_risk_score(
+        self,
+        disease_coverage_pct: float,
+        affected_canopy_pct: float,
+        severe_hotspots: int,
+        total_hotspots: int,
+        quality_score: float
+    ) -> float:
+        quality_factor = _clamp(quality_score / 100.0, 0.35, 1.0)
+        hotspot_pressure = min(total_hotspots * 5.2 + severe_hotspots * 9.0, 58.0)
+        risk = (0.32 * disease_coverage_pct + 0.78 * affected_canopy_pct + hotspot_pressure) * quality_factor
+        return _clamp(float(risk), 0.0, 100.0)
+
+    def _estimate_yield_risk(
+        self,
+        health_percentage: float,
+        disease_risk_score: float,
+        vegetation_percentage: float,
+        confidence: float
+    ) -> float:
+        health_penalty = _clamp(100.0 - health_percentage, 0.0, 100.0) * 0.48
+        disease_penalty = disease_risk_score * 0.36
+        canopy_penalty = _clamp(45.0 - vegetation_percentage, 0.0, 45.0) * 0.35
+        confidence_penalty = _clamp(65.0 - confidence, 0.0, 65.0) * 0.14
+        return _clamp(float(health_penalty + disease_penalty + canopy_penalty + confidence_penalty), 0.0, 100.0)
+
+    def _classify_risk(self, score: float) -> str:
+        if score >= 75:
+            return "Very High"
+        if score >= 55:
+            return "High"
+        if score >= 35:
+            return "Moderate"
+        if score >= 18:
+            return "Low"
+        return "Minimal"
 
     def generate_health_map(self, image: np.ndarray, detections: List[Dict]) -> np.ndarray:
         """
@@ -364,6 +644,14 @@ class CropHealthDetector:
             'status': detection_results['status'],
             'disease_summary': detection_results['disease_counts'],
             'total_detections': detection_results['total_detections'],
+            'analysis_confidence': detection_results.get('analysis_confidence'),
+            'quality_metrics': detection_results.get('quality_metrics', {}),
+            'engine': detection_results.get('engine'),
+            'domain_specific': detection_results.get('domain_specific', False),
+            'fallback_used': detection_results.get('fallback_used', False),
+            'area_metrics': detection_results.get('area_metrics', {}),
+            'agronomic_risk': detection_results.get('agronomic_risk', {}),
+            'warnings': detection_results.get('warnings', []),
             'damaged_area_stats': contour_stats,
             'recommendations': self._generate_recommendations(detection_results, contour_stats)
         }

@@ -1,7 +1,9 @@
-import React, { useState, useEffect } from 'react';
-import { Upload, Image as ImageIcon, Leaf, TrendingUp, AlertTriangle, CheckCircle, XCircle, Loader, Cpu, Zap, Brain, Apple } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Upload, Image as ImageIcon, Leaf, TrendingUp, AlertTriangle, CheckCircle, XCircle, Loader, Cpu, Zap, Brain, Apple, PlayCircle, FlaskConical } from 'lucide-react';
+import { API_CONFIG } from './api/config';
+import CropMonitoring from './CropMonitoring';
 
-const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
+const CropHealthMonitor = ({ darkMode = false, language = 'en', t = (key) => key }) => {
   // Dark mode classes
   const bgClass = darkMode ? 'bg-gray-900' : 'bg-gradient-to-br from-green-50 to-blue-50';
   const cardBgClass = darkMode ? 'bg-gray-800' : 'bg-white';
@@ -13,7 +15,7 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
   const [selectedModel, setSelectedModel] = useState(null);
   const [availableModels, setAvailableModels] = useState([]);
   const [loadingModels, setLoadingModels] = useState(true);
-  const [detectionMethod, setDetectionMethod] = useState('yolo'); // 'yolo' or 'custom'
+  const [detectionMethod, setDetectionMethod] = useState('unified_vision');
   const [availableMethods, setAvailableMethods] = useState([]);
   const [loadingMethods, setLoadingMethods] = useState(true);
   const [uploadedImage, setUploadedImage] = useState(null);
@@ -21,22 +23,29 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
   const [analyzing, setAnalyzing] = useState(false);
   const [analysisResult, setAnalysisResult] = useState(null);
   const [error, setError] = useState(null);
+  const [testSamples, setTestSamples] = useState([]);
+  const [testResults, setTestResults] = useState([]);
+  const [runningTestSuite, setRunningTestSuite] = useState(false);
+  const API_BASE_URL = API_CONFIG.MAVLINK_API;
+  const IMAGE_API_BASE_URL = API_CONFIG.IMAGE_API;
 
-  const API_BASE_URL = 'http://localhost:8000';
-
-  // Load available models and methods on mount
-  useEffect(() => {
-    fetchAvailableModels();
-    fetchDetectionMethods();
-  }, []);
-
-  const fetchDetectionMethods = async () => {
+  const fetchDetectionMethods = useCallback(async () => {
     try {
       const response = await fetch(`${API_BASE_URL}/api/detection-methods`);
       if (response.ok) {
         const data = await response.json();
         // Add apple counting method
-        const methods = data.methods || [];
+        const methods = [
+          {
+            id: 'unified_vision',
+            name: 'Unified Vision',
+            description: 'Image, video, leaf, stem, fruit, and early stress analysis',
+            pros: ['Works without fruit', 'Video/drone ready', 'Shows leaf and stem stress'],
+            cons: ['Needs trained field model for certified accuracy'],
+            endpoint: '/api/analyze/image'
+          },
+          ...(data.methods || [])
+        ];
         methods.push({
           id: 'apple_count',
           name: 'Apple Counter',
@@ -52,9 +61,9 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
     } finally {
       setLoadingMethods(false);
     }
-  };
+  }, [API_BASE_URL]);
 
-  const fetchAvailableModels = async () => {
+  const fetchAvailableModels = useCallback(async () => {
     try {
       const response = await fetch(`${API_BASE_URL}/api/models/list`);
       if (response.ok) {
@@ -69,7 +78,26 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
     } finally {
       setLoadingModels(false);
     }
-  };
+  }, [API_BASE_URL]);
+
+  const fetchTestSamples = useCallback(async () => {
+    try {
+      const response = await fetch(`${IMAGE_API_BASE_URL}/api/test-samples`);
+      if (response.ok) {
+        const data = await response.json();
+        setTestSamples(data.samples || []);
+      }
+    } catch (err) {
+      console.error('Failed to fetch test samples:', err);
+    }
+  }, [IMAGE_API_BASE_URL]);
+
+  // Load available models, methods, and local test fixtures on mount.
+  useEffect(() => {
+    fetchAvailableModels();
+    fetchDetectionMethods();
+    fetchTestSamples();
+  }, [fetchAvailableModels, fetchDetectionMethods, fetchTestSamples]);
 
   const handleModelChange = async (modelId) => {
     try {
@@ -117,7 +145,9 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
 
     // Choose endpoint based on detection method
     let endpoint;
-    if (detectionMethod === 'apple_count') {
+    if (detectionMethod === 'unified_vision') {
+      endpoint = `${IMAGE_API_BASE_URL}/api/analyze/image?mode=both&crop_type=${selectedCrop}&aerial_profile=off`;
+    } else if (detectionMethod === 'apple_count') {
       endpoint = `${API_BASE_URL}/api/apple/count`;
     } else if (detectionMethod === 'scientific') {
       endpoint = `${API_BASE_URL}/api/health/analyze-scientific?crop_type=${selectedCrop}`;
@@ -141,9 +171,38 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
 
       // Normalize response based on detection method
       let normalizedData = data;
-      if (detectionMethod === 'scientific') {
+      if (detectionMethod === 'unified_vision') {
+        const fusion = data.results?.fusion || {};
+        const organs = data.results?.plant_organs || {};
+        const cv = data.results?.cv || {};
+        const diseaseSummary = {
+          early_stress: organs.organ_counts?.stress_regions || 0,
+          leaf_canopy: organs.organ_counts?.leaf_canopy_regions || 0,
+          stems: organs.organ_counts?.stem_or_branch_regions || 0,
+          fruit_or_immature: organs.organ_counts?.fruit_or_immature_fruit_regions || 0
+        };
+
+        normalizedData = {
+          ...data,
+          report: {
+            overall_health: fusion.health_score ?? cv.overall_health_score ?? 0,
+            status: fusion.health_status || cv.health_status || organs.early_disease_risk_level || 'Unknown',
+            disease_summary: diseaseSummary,
+            damaged_area_stats: null,
+            recommendations: [
+              ...(organs.recommendations || []),
+              ...(organs.warnings || [])
+            ]
+          },
+          plant_organs: organs,
+          fusion,
+          quality: data.results?.quality || {},
+          visualization: data.visualization
+        };
+      } else if (detectionMethod === 'scientific') {
         // Convert scientific detector response to expected format
         const diseaseSummary = {};
+        const noPlantMaterial = Boolean(data.health_metrics?.error);
 
         // Count diseases
         if (data.diseases) {
@@ -154,7 +213,7 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
         }
 
         // Add healthy if no diseases detected
-        if (Object.keys(diseaseSummary).length === 0) {
+        if (!noPlantMaterial && Object.keys(diseaseSummary).length === 0) {
           diseaseSummary['healthy'] = 1;
         }
 
@@ -162,9 +221,14 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
           ...data,
           report: {
             overall_health: data.health_metrics?.health_score || 0,
-            status: data.health_metrics?.status || data.summary?.status || 'Unknown',
+            status: data.health_metrics?.error || data.health_metrics?.status || data.summary?.status || 'Unknown',
             disease_summary: diseaseSummary,
-            damaged_area_stats: null
+            damaged_area_stats: null,
+            recommendations: data.recommendations?.length
+              ? data.recommendations
+              : data.summary?.message
+                ? [data.summary.message]
+                : []
           },
           visualization: data.visualization
         };
@@ -186,7 +250,8 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
             overall_health: data.health_percentage || 0,
             status: data.status_label || 'Unknown',
             disease_summary: diseaseSummary,
-            damaged_area_stats: null
+            damaged_area_stats: null,
+            recommendations: data.recommendations || data.warnings || []
           }
         };
       } else if (detectionMethod === 'apple_count') {
@@ -202,7 +267,8 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
               'unhealthy': data.unhealthy_apples || 0
             },
             damaged_area_stats: null,
-            total_apples: data.total_apples || 0
+            total_apples: data.total_apples || 0,
+            recommendations: data.warnings || []
           },
           // Pass through additional detailed data
           apples: data.apples || [],
@@ -218,6 +284,23 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
       setError(err.message);
     } finally {
       setAnalyzing(false);
+    }
+  };
+
+  const runTestSuite = async () => {
+    setRunningTestSuite(true);
+    setError(null);
+    try {
+      const response = await fetch(`${IMAGE_API_BASE_URL}/api/test-samples/run?mode=both`);
+      if (!response.ok) {
+        throw new Error(`Test suite failed: ${response.statusText}`);
+      }
+      const data = await response.json();
+      setTestResults(data.results || []);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setRunningTestSuite(false);
     }
   };
 
@@ -256,6 +339,10 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
         </div>
 
         {/* Main Content */}
+        <CropMonitoring darkMode={darkMode} language={language} />
+        <details className={`rounded-xl border ${borderClass} p-4`}>
+        <summary className="cursor-pointer font-semibold mb-4">{language === 'fa' ? 'ابزارهای آزمایشی قبلی و نمونه‌های تست' : 'Legacy experimental tools & test samples'}</summary>
+        <p className="text-sm mb-5">{language === 'fa' ? 'امتیازها و برچسب‌های این بخش آزمایشی هستند و دقت مزرعه‌ای تأییدشده ندارند. برای پایش سیب و سویا از بخش بالای صفحه استفاده کنید؛ تحلیل باغ در مسیر قدیمی برای سویا غیرفعال شده است.' : 'Scores and labels in this section are experimental and have no validated field accuracy. Use the monitoring section above for apple and soybean. Legacy orchard analysis is disabled for soybean.'}</p>
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* Left Panel - Upload & Controls */}
           <div className={`${cardBgClass} rounded-xl shadow-lg p-6`}>
@@ -320,7 +407,9 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
                       }`}
                     >
                       <div className="flex items-center gap-2 mb-2">
-                        {method.id === 'yolo' ? (
+                        {method.id === 'unified_vision' ? (
+                          <FlaskConical className="w-5 h-5 text-emerald-500" />
+                        ) : method.id === 'yolo' ? (
                           <Brain className="w-5 h-5 text-purple-500" />
                         ) : method.id === 'scientific' ? (
                           <Leaf className="w-5 h-5 text-green-500" />
@@ -348,9 +437,11 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
               {detectionMethod && (
                 <p className={`text-xs ${darkMode ? 'text-gray-500' : 'text-gray-500'} mt-2`}>
                   {detectionMethod === 'yolo'
-                    ? '🧠 Using deep learning for maximum accuracy'
+                    ? '🧠 Experimental model output; field validation required'
+                    : detectionMethod === 'unified_vision'
+                    ? '🌿 Unified image/video analysis for fruit, leaves, stems, and early stress'
                     : detectionMethod === 'scientific'
-                    ? '🔬 Research-based analysis with disease identification'
+                    ? '🔬 Experimental symptom candidates; ground confirmation required'
                     : detectionMethod === 'apple_count'
                     ? '🍎 Count apples and analyze their health status'
                     : '⚡ Using classical computer vision for speed'}
@@ -388,7 +479,7 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
               )}
               {selectedModel && (
                 <p className={`text-xs ${darkMode ? 'text-gray-500' : 'text-gray-500'} mt-1`}>
-                  💡 Smaller models are faster, larger models are more accurate
+                  💡 Model size alone does not establish accuracy on your crop or camera.
                 </p>
               )}
             </div>
@@ -476,6 +567,125 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
                     </span>
                   </div>
                 </div>
+
+                {(() => {
+                  const quality = analysisResult.quality || analysisResult.report?.quality_metrics || {};
+                  const confidence = analysisResult.fusion?.analysis_confidence || analysisResult.report?.analysis_confidence;
+                  const risks = analysisResult.report?.agronomic_risk || analysisResult.results?.cv?.agronomic_risk || {};
+                  const issues = Array.isArray(quality.issues) ? quality.issues : [];
+                  const warnings = [
+                    ...(analysisResult.report?.warnings || []),
+                    ...(analysisResult.plant_organs?.warnings || [])
+                  ];
+
+                  if (!quality.quality_score && !confidence && !Object.keys(risks).length && warnings.length === 0) {
+                    return null;
+                  }
+
+                  return (
+                    <div className={`${darkMode ? 'bg-slate-900/60 border-slate-700' : 'bg-slate-50 border-slate-200'} rounded-lg p-4 border`}>
+                      <h3 className={`text-lg font-semibold ${textClass} mb-3 flex items-center gap-2`}>
+                        <Cpu className="w-5 h-5 text-blue-500" />
+                        Processing Quality
+                      </h3>
+                      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                        <div className={`${darkMode ? 'bg-gray-800' : 'bg-white'} rounded p-3`}>
+                          <p className={`text-xs ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>Frame Quality</p>
+                          <p className={`text-2xl font-bold ${textClass}`}>{quality.quality_score?.toFixed?.(1) ?? '--'}</p>
+                        </div>
+                        <div className={`${darkMode ? 'bg-gray-800' : 'bg-white'} rounded p-3`}>
+                          <p className={`text-xs ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>Confidence</p>
+                          <p className={`text-2xl font-bold ${textClass}`}>{confidence?.toFixed?.(1) ?? '--'}%</p>
+                        </div>
+                        <div className={`${darkMode ? 'bg-gray-800' : 'bg-white'} rounded p-3`}>
+                          <p className={`text-xs ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>Disease Risk</p>
+                          <p className={`text-2xl font-bold ${darkMode ? 'text-orange-300' : 'text-orange-600'}`}>
+                            {risks.disease_risk_score?.toFixed?.(1) ?? '--'}
+                          </p>
+                        </div>
+                        <div className={`${darkMode ? 'bg-gray-800' : 'bg-white'} rounded p-3`}>
+                          <p className={`text-xs ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>Yield Risk</p>
+                          <p className={`text-2xl font-bold ${darkMode ? 'text-amber-300' : 'text-amber-600'}`}>
+                            {risks.yield_risk_score?.toFixed?.(1) ?? '--'}
+                          </p>
+                        </div>
+                      </div>
+                      {(issues.length > 0 || warnings.length > 0) && (
+                        <div className="mt-3 space-y-2">
+                          {issues.length > 0 && (
+                            <div className={`text-sm ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                              Issues: {issues.map((issue) => issue.replace(/_/g, ' ')).join(', ')}
+                            </div>
+                          )}
+                          {warnings.slice(0, 3).map((warning, idx) => (
+                            <div key={idx} className={`flex gap-2 text-sm ${darkMode ? 'text-amber-200' : 'text-amber-800'}`}>
+                              <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                              <span>{warning}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* Unified plant organ analysis */}
+                {analysisResult.plant_organs && (
+                  <div className={`${darkMode ? 'bg-emerald-900/20' : 'bg-emerald-50'} rounded-lg p-4 border ${darkMode ? 'border-emerald-700' : 'border-emerald-200'}`}>
+                    <h3 className={`text-lg font-semibold ${textClass} mb-3 flex items-center gap-2`}>
+                      <FlaskConical className="w-5 h-5 text-emerald-600" />
+                      Leaf, Stem, Fruit & Early Stress
+                    </h3>
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
+                      <div className={`${darkMode ? 'bg-gray-800' : 'bg-white'} rounded p-3`}>
+                        <p className={`text-xs ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>Early Risk</p>
+                        <p className={`text-2xl font-bold ${darkMode ? 'text-orange-300' : 'text-orange-600'}`}>
+                          {analysisResult.plant_organs.early_disease_risk_score?.toFixed(1)}
+                        </p>
+                        <p className={`text-xs ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>
+                          {analysisResult.plant_organs.early_disease_risk_level}
+                        </p>
+                      </div>
+                      <div className={`${darkMode ? 'bg-gray-800' : 'bg-white'} rounded p-3`}>
+                        <p className={`text-xs ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>Leaf Canopy</p>
+                        <p className={`text-2xl font-bold ${darkMode ? 'text-green-300' : 'text-green-600'}`}>
+                          {analysisResult.plant_organs.coverage?.leaf_canopy_percentage?.toFixed(1)}%
+                        </p>
+                      </div>
+                      <div className={`${darkMode ? 'bg-gray-800' : 'bg-white'} rounded p-3`}>
+                        <p className={`text-xs ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>Stress In Canopy</p>
+                        <p className={`text-2xl font-bold ${darkMode ? 'text-yellow-300' : 'text-yellow-600'}`}>
+                          {analysisResult.plant_organs.coverage?.stress_in_canopy_percentage?.toFixed(1)}%
+                        </p>
+                      </div>
+                      <div className={`${darkMode ? 'bg-gray-800' : 'bg-white'} rounded p-3`}>
+                        <p className={`text-xs ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>Fruit Regions</p>
+                        <p className={`text-2xl font-bold ${darkMode ? 'text-red-300' : 'text-red-600'}`}>
+                          {analysisResult.plant_organs.organ_counts?.fruit_or_immature_fruit_regions || 0}
+                        </p>
+                      </div>
+                    </div>
+                    {analysisResult.plant_organs.reference_classifier && (
+                      <div className={`${darkMode ? 'bg-gray-800 text-gray-200' : 'bg-white text-gray-700'} rounded p-3 mb-3 text-sm`}>
+                        <div className="flex justify-between gap-3">
+                          <span>PlantVillage reference match</span>
+                          <strong>{analysisResult.plant_organs.reference_classifier.label}</strong>
+                        </div>
+                        <div className={`text-xs mt-1 ${darkMode ? 'text-gray-400' : 'text-gray-500'}`}>
+                          Confidence: {analysisResult.plant_organs.reference_classifier.confidence?.toFixed(1)}%
+                        </div>
+                      </div>
+                    )}
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-sm">
+                      {Object.entries(analysisResult.plant_organs.organ_counts || {}).map(([name, count]) => (
+                        <div key={name} className={`${darkMode ? 'bg-gray-800 text-gray-300' : 'bg-white text-gray-700'} rounded px-3 py-2 flex justify-between`}>
+                          <span>{name.replace(/_/g, ' ')}</span>
+                          <strong>{count}</strong>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* Apple Count Summary - only show for apple_count method */}
                 {analysisResult.report.total_apples !== undefined && (
@@ -704,10 +914,111 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
             ) : (
               <div className={`flex flex-col items-center justify-center h-64 ${darkMode ? 'text-gray-500' : 'text-gray-400'}`}>
                 <Leaf className="w-16 h-16 mb-4" />
-                <p className="text-lg">{t('uploadAndAnalyzeImage')}</p>
+                <p className="text-lg">{t('uploadAnalyzeImage')}</p>
               </div>
             )}
           </div>
+        </div>
+
+        {/* Unified Vision Test Lab */}
+        <div className={`mt-8 ${cardBgClass} rounded-xl shadow-lg p-6`}>
+          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 mb-5">
+            <div>
+              <h2 className={`text-2xl font-bold ${textClass} flex items-center gap-2`}>
+                <FlaskConical className="w-6 h-6 text-emerald-600" />
+                Unified Vision Test Lab
+              </h2>
+              <p className={`text-sm ${darkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                Real PlantVillage photos for healthy leaves, apple scab, black rot, cedar rust, and soybean leaves
+              </p>
+            </div>
+            <button
+              onClick={runTestSuite}
+              disabled={runningTestSuite}
+              className={`px-5 py-3 rounded-lg text-white font-semibold flex items-center justify-center gap-2 ${
+                runningTestSuite ? 'bg-gray-400 cursor-not-allowed' : 'bg-emerald-600 hover:bg-emerald-700'
+              }`}
+            >
+              {runningTestSuite ? <Loader className="w-4 h-4 animate-spin" /> : <PlayCircle className="w-4 h-4" />}
+              Run Sample Tests
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
+            {testSamples.map((sample) => (
+              <div key={sample.id} className={`border ${borderClass} rounded-lg overflow-hidden ${darkMode ? 'bg-gray-800' : 'bg-white'}`}>
+                <img
+                  src={`data:image/jpeg;base64,${sample.image}`}
+                  alt={sample.name}
+                  className="w-full h-40 object-cover"
+                />
+                  <div className="p-3">
+                    <h3 className={`font-semibold ${textClass}`}>{sample.name}</h3>
+                    <p className={`text-xs ${darkMode ? 'text-emerald-300' : 'text-emerald-700'} mt-1`}>
+                      Real dataset: {sample.source_dataset}
+                    </p>
+                    <p className={`text-xs ${darkMode ? 'text-gray-400' : 'text-gray-600'} mt-1`}>{sample.expected}</p>
+                  </div>
+                </div>
+            ))}
+          </div>
+
+          {testResults.length > 0 && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              {testResults.map((result) => {
+                const organs = result.results?.plant_organs || {};
+                const fusion = result.results?.fusion || {};
+                return (
+                  <div key={result.id} className={`border ${borderClass} rounded-lg overflow-hidden ${darkMode ? 'bg-gray-800' : 'bg-white'}`}>
+                    <div className="grid grid-cols-2">
+                      <div>
+                        <p className={`text-xs px-3 py-2 ${darkMode ? 'text-gray-400 bg-gray-900' : 'text-gray-600 bg-gray-50'}`}>Original</p>
+                        <img src={`data:image/jpeg;base64,${result.original}`} alt={`${result.name} original`} className="w-full h-48 object-cover" />
+                      </div>
+                      <div>
+                        <p className={`text-xs px-3 py-2 ${darkMode ? 'text-gray-400 bg-gray-900' : 'text-gray-600 bg-gray-50'}`}>Processed</p>
+                        <img src={`data:image/jpeg;base64,${result.visualization}`} alt={`${result.name} processed`} className="w-full h-48 object-cover" />
+                      </div>
+                    </div>
+                    <div className="p-4">
+                      <h3 className={`font-semibold ${textClass}`}>{result.name}</h3>
+                      <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3 text-sm">
+                        <div className={`${darkMode ? 'bg-gray-900' : 'bg-gray-50'} rounded p-2`}>
+                          <p className="text-xs opacity-70">Health</p>
+                          <p className="font-bold">{fusion.health_score?.toFixed(1) ?? '--'}%</p>
+                        </div>
+                        <div className={`${darkMode ? 'bg-gray-900' : 'bg-gray-50'} rounded p-2`}>
+                          <p className="text-xs opacity-70">Early Risk</p>
+                          <p className="font-bold">{organs.early_disease_risk_score?.toFixed(1) ?? '--'}</p>
+                        </div>
+                        <div className={`${darkMode ? 'bg-gray-900' : 'bg-gray-50'} rounded p-2`}>
+                          <p className="text-xs opacity-70">Stress Regions</p>
+                          <p className="font-bold">{organs.organ_counts?.stress_regions ?? 0}</p>
+                        </div>
+                        <div className={`${darkMode ? 'bg-gray-900' : 'bg-gray-50'} rounded p-2`}>
+                          <p className="text-xs opacity-70">Fruit Regions</p>
+                          <p className="font-bold">{organs.organ_counts?.fruit_or_immature_fruit_regions ?? 0}</p>
+                        </div>
+                      </div>
+                      {(organs.warnings || []).slice(0, 2).map((warning, index) => (
+                        <p key={index} className={`text-xs mt-2 ${darkMode ? 'text-yellow-300' : 'text-yellow-700'}`}>
+                          {warning}
+                        </p>
+                      ))}
+                      {organs.reference_classifier && (
+                        <p className={`text-xs mt-2 ${darkMode ? 'text-blue-300' : 'text-blue-700'}`}>
+                          Reference match: {organs.reference_classifier.label} ({organs.reference_classifier.confidence?.toFixed(1)}%)
+                        </p>
+                      )}
+                      <p className={`text-xs mt-2 ${darkMode ? 'text-emerald-300' : 'text-emerald-700'}`}>
+                        Dataset label: {result.dataset_label}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Disease Info Cards */}
@@ -781,6 +1092,7 @@ const CropHealthMonitor = ({ darkMode = false, t = (key) => key }) => {
             </div>
           </div>
         </div>
+        </details>
       </div>
     </div>
   );

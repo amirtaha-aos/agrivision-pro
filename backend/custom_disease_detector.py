@@ -105,6 +105,20 @@ class CustomDiseaseDetector:
             'enhanced': enhanced
         }
 
+    def estimate_plant_material_ratio(self, hsv: np.ndarray) -> float:
+        """Estimate visible plant/fruit pixels so pale backgrounds do not become disease."""
+        hue = hsv[:, :, 0]
+        sat = hsv[:, :, 1]
+        val = hsv[:, :, 2]
+
+        saturated = (sat > 35) & (val > 35) & (val < 250)
+        green = (hue >= 25) & (hue <= 95) & saturated
+        red_fruit = ((hue <= 12) | (hue >= 165)) & saturated
+        yellow_or_brown = (hue >= 10) & (hue <= 35) & (sat > 30) & (val > 35) & (val < 235)
+        plant_like = green | red_fruit | yellow_or_brown
+
+        return float(np.sum(plant_like) / max(plant_like.size, 1) * 100)
+
     def extract_texture_features(self, gray_patch: np.ndarray) -> Dict[str, float]:
         """
         Extract texture features using statistical methods
@@ -264,6 +278,26 @@ class CustomDiseaseDetector:
         # Preprocess
         processed = self.preprocess_image(image)
         hsv = processed['hsv']
+        plant_material_ratio = self.estimate_plant_material_ratio(hsv)
+
+        if plant_material_ratio < 1.5:
+            visualization = self.visualize_detections(image, [])
+            return {
+                'method': 'Custom Computer Vision',
+                'crop_type': crop_type,
+                'detections': [],
+                'disease_counts': {},
+                'total_detections': 0,
+                'healthy_count': 0,
+                'diseased_count': 0,
+                'health_percentage': 0.0,
+                'status': 'No plant material detected',
+                'plant_material_ratio': round(plant_material_ratio, 2),
+                'warnings': [
+                    'No reliable plant or fruit material was detected; custom CV skipped disease classification.'
+                ],
+                'visualization': visualization
+            }
 
         all_detections = []
         disease_counts = {}
@@ -393,7 +427,9 @@ class CustomDiseaseDetector:
         # Generate recommendations
         recommendations = []
 
-        if results['health_percentage'] < 50:
+        if results.get('status') == 'No plant material detected':
+            recommendations.extend(results.get('warnings', []))
+        elif results['health_percentage'] < 50:
             recommendations.append("⚠️ URGENT: Multiple disease detections - immediate treatment required")
 
         for disease, count in results['disease_counts'].items():

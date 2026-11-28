@@ -1,0 +1,138 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import LiveCropView from './LiveCropView';
+
+test('shows a matching annotated frame and independent session count, and stops its socket', async () => {
+  const originalSocket = global.WebSocket;
+  const originalFetch = global.fetch;
+  const originalAudio = window.AudioContext;
+  const play = jest.fn();
+  window.AudioContext = class {
+    state = 'running';
+    currentTime = 0;
+    resume = jest.fn().mockResolvedValue();
+    close = jest.fn().mockResolvedValue();
+    createOscillator = () => ({
+      frequency: {}, connect: jest.fn(), start: play, stop: jest.fn(),
+    });
+    createGain = () => ({
+      gain: { setValueAtTime: jest.fn(), linearRampToValueAtTime: jest.fn() },
+      connect: jest.fn(),
+    });
+  };
+  const sockets = [];
+  global.WebSocket = class {
+    static OPEN = 1;
+    readyState = 1;
+    send = jest.fn();
+    close = jest.fn();
+    constructor() { sockets.push(this); }
+  };
+  global.fetch = jest.fn().mockResolvedValue({ok:true, json:async()=>({samples:[{
+    id:'apple-canada-okanagan', title:'Orchard', crop:'apple', available:true, poster_url:'/poster',
+  }]})});
+  try {
+    render(<LiveCropView language="en" />);
+    await screen.findByRole('option',{name:'Orchard'});
+    fireEvent.change(screen.getByLabelText('Apple model'), {target:{value:'orchard'}});
+    expect(screen.queryByLabelText('Apple detection')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button',{name:'Start inspection'}));
+    await waitFor(()=>expect(sockets).toHaveLength(1));
+    const socket = sockets[0];
+    act(()=>{socket.onopen();socket.onmessage({data:JSON.stringify({type:'ready'})});});
+    expect(JSON.parse(socket.send.mock.calls[0][0]).detector).toBe('orchard');
+    expect(socket.send).toHaveBeenCalledWith('next');
+    act(()=>socket.onmessage({data:JSON.stringify({
+      type:'frame', mode:'apple', detector:'orchard', image:'AAAA', seconds:1, visible:1, reference_visible:3, reference_unique:5, total:7, width:100, height:80,
+      reference_boxes:[{id:1051,box:[.17,.2,.35,.4]}],
+      objects:[{id:12,box:[.2,.2,.4,.4],confirmed:true,confidence:.6,appearance:'inspect_surface'}],
+    })}));
+    expect(screen.getByRole('button',{name:'#12 Check surface spot'})).toBeVisible();
+    expect(screen.getByText(/experimental fruit count/)).toBeVisible();
+    expect(screen.getByText(/Reference · labelled fruit/)).toHaveTextContent('3');
+    expect(screen.getByText(/Reference · unique fruit/)).toHaveTextContent('5');
+    fireEvent.click(screen.getByLabelText('Show reference boxes'));
+    expect(document.querySelector('span.border-fuchsia-300')).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText('Show reference boxes'));
+    expect(document.querySelector('span.border-fuchsia-300')).not.toBeInTheDocument();
+    expect(screen.getByText('Tracks counted').parentElement).toHaveTextContent('7');
+    expect(screen.getByText('Apples in frame').parentElement).toHaveTextContent('1');
+
+    const sendQuality = issues => act(() => socket.onmessage({ data: JSON.stringify({
+      type: 'frame', mode: 'apple', image: 'AAAA', seconds: 2, visible: issues.length ? null : 0, total: 7,
+      analysis_skipped: issues.length > 0,
+      objects: [], quality: { issues, light_support_pct: 100 },
+    }) }));
+    const sendDarkFrame = () => sendQuality(['blur_or_low_texture', 'underexposed']);
+    const audioButton = screen.getByRole('button', { name: /Alarm sound/ });
+    expect(audioButton).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(audioButton);
+    await waitFor(() => expect(audioButton).toHaveAttribute('aria-pressed', 'true'));
+    sendDarkFrame();
+    expect(screen.getByText('Frame analysis skipped due to capture quality.')).toBeVisible();
+    expect(screen.getByText('Tracks counted').parentElement).toHaveTextContent('7');
+    expect(screen.queryByText(/No identifiable apples/)).not.toBeInTheDocument();
+    sendDarkFrame();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    sendDarkFrame();
+    expect(screen.getByRole('alert')).toHaveTextContent('Image too dark');
+    sendDarkFrame();
+    expect(play).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 4; i++) sendQuality([]);
+    expect(screen.getByRole('alert')).toBeVisible();
+    sendQuality([]);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText('Frame analysis skipped due to capture quality.')).not.toBeInTheDocument();
+    sendQuality(['clipped_highlights']);
+    sendQuality(['blur_or_low_texture']);
+    sendDarkFrame();
+    expect(screen.getByRole('alert')).toHaveTextContent('Image too dark');
+    sendQuality(['clipped_highlights']);
+    expect(screen.getByRole('alert')).toHaveTextContent('Highlights are blown out');
+    expect(play).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole('button',{name:'Stop'}));
+    expect(socket.close).toHaveBeenCalled();
+    expect(screen.getByRole('status')).toHaveTextContent('Stopped');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Inspection target'), {target:{value:'plant'}});
+    fireEvent.click(screen.getByRole('button',{name:'Start inspection'}));
+    await waitFor(()=>expect(sockets).toHaveLength(2));
+    act(()=>sockets[1].onopen());
+    expect(JSON.parse(sockets[1].send.mock.calls[0][0]).view).toBe('plant');
+    act(()=>sockets[1].onmessage({data:JSON.stringify({
+      type:'frame',mode:'tree_crowns',image:'AAAA',seconds:0,visible:1,total:0,width:100,height:80,
+      objects:[{id:1,box:[.1,.2,.4,.6],appearance:'inspect_yellow',yellow_percent:24}],
+    })}));
+    expect(screen.getByText('Candidate tree crowns').parentElement).toHaveTextContent('1');
+    expect(screen.getByText(/Yellow share of measured foliage/)).toHaveTextContent('24%');
+  } finally {
+    global.WebSocket = originalSocket;
+    global.fetch = originalFetch;
+    window.AudioContext = originalAudio;
+  }
+});
+
+test('a late sample catalog cannot start playback after the user selects a local video', async () => {
+  const originalFetch = global.fetch;
+  const originalSocket = global.WebSocket;
+  const previousUrl = window.location.href;
+  let loadCatalog;
+  global.fetch = jest.fn(() => new Promise(resolve => { loadCatalog = resolve; }));
+  global.WebSocket = jest.fn();
+  window.history.replaceState({}, '', '?view=live&sample=apple-canada-okanagan');
+  try {
+    render(<LiveCropView language="en" />);
+    fireEvent.change(screen.getByLabelText('Video source'), { target: { value: 'file' } });
+    expect(screen.getByLabelText('Select video')).toBeVisible();
+    await act(async () => loadCatalog({
+      ok: true,
+      json: async () => ({ samples: [{ id: 'apple-canada-okanagan', title: 'Orchard', crop: 'apple', available: true }] }),
+    }));
+    expect(screen.getByRole('button', { name: 'Start inspection' })).toBeDisabled();
+    expect(global.WebSocket).not.toHaveBeenCalled();
+  } finally {
+    global.WebSocket = originalSocket;
+    global.fetch = originalFetch;
+    window.history.replaceState({}, '', previousUrl);
+  }
+});

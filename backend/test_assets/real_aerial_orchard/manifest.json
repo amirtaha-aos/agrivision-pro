@@ -1,0 +1,37 @@
+{
+  "source": "Wikimedia Commons",
+  "samples": [
+    {
+      "id": "apple_orchard_geograph",
+      "name": "Orchard of apple trees",
+      "filename": "apple_orchard_geograph.jpg",
+      "page": "https://commons.wikimedia.org/wiki/File:Orchard_of_apple_trees_-_geograph.org.uk_-_2832057.jpg",
+      "source_dataset": "Wikimedia Commons / Geograph Britain and Ireland",
+      "expected": "Several apple trees in rows; perspective is oblique rather than nadir."
+    },
+    {
+      "id": "orchard_trees_lyveden",
+      "name": "Orchard trees at Lyveden",
+      "filename": "orchard_trees_lyveden.jpg",
+      "page": "https://commons.wikimedia.org/wiki/File:Orchard_Trees_at_Lyveden_New_Bield_-_geograph.org.uk_-_324718.jpg",
+      "source_dataset": "Wikimedia Commons / Geograph Britain and Ireland",
+      "expected": "Small orchard scene with separated young trees."
+    },
+    {
+      "id": "pomegranate_orchard_rows",
+      "name": "Pomegranate orchard rows",
+      "filename": "pomegranate_orchard_rows.jpg",
+      "page": "https://commons.wikimedia.org/wiki/File:Pomegranate_trees_at_Skylake_Ranch_(2024)-104A6812.jpg",
+      "source_dataset": "Wikimedia Commons",
+      "expected": "Rows of orchard trees; count is an estimate from visible crowns."
+    },
+    {
+      "id": "dragon_fruit_aerial_farm",
+      "name": "Aerial view of mixed orchard farm",
+      "filename": "dragon_fruit_aerial_farm.jpg",
+      "page": "https://commons.wikimedia.org/wiki/File:FARMERS_GOV-_Dragon_Fruit_Farmer_Leonardo_Aguila_(20181113-FPAC-LSC-0977).jpg",
+      "source_dataset": "Wikimedia Commons / USDA",
+      "expected": "Mixed aerial farm/orchard view with many tree crowns and variable canopy."
+    }
+  ]
+}

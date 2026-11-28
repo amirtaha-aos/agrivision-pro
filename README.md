@@ -1,335 +1,77 @@
-# 🌾 AgriVision Pro
+# AgriVision Pro
 
-**AI-Powered Agricultural Drone Management System**
+AgriVision Pro brings agricultural drone survey planning, MAVLink telemetry, and RGB crop inspection into one local dashboard. The React frontend runs alongside separate FastAPI services for flight operations and image processing.
 
-Control your drone, detect crop diseases with AI, and monitor farm health in real-time.
+[![AgriVision Pro demo showing apple inspection and a QGroundControl survey route](docs/demo-cover.jpg)](https://github.com/amirtaha-aos/agrivision-pro/releases/download/v2026.11.28/AgriVision-Pro-LinkedIn-Demo.mp4)
 
-[![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-Latest-green.svg)](https://fastapi.tiangolo.com/)
-[![YOLOv8](https://img.shields.io/badge/YOLOv8-Ultralytics-purple.svg)](https://github.com/ultralytics/ultralytics)
+## Demo videos
 
----
+| Video | What it shows |
+| --- | --- |
+| [Full walkthrough](https://github.com/amirtaha-aos/agrivision-pro/releases/download/v2026.11.28/AgriVision-Pro-LinkedIn-Demo.mp4) | Crop inspection, mission planning, and the PX4 simulation |
+| [Crop inspection](https://github.com/amirtaha-aos/agrivision-pro/releases/download/v2026.11.28/01-Crop-Inspection.mp4) | Apple tracking, soybean RGB inspection, and an orchard scouting map |
+| [Mission planning](https://github.com/amirtaha-aos/agrivision-pro/releases/download/v2026.11.28/02-Mission-Planning.mp4) | Coverage planning for a published farm boundary, battery sorties, and QGroundControl export |
+| [PX4 SITL tests](https://github.com/amirtaha-aos/agrivision-pro/releases/download/v2026.11.28/03-PX4-SITL-Tests.mp4) | Mission upload, telemetry recovery, battery-triggered return, and resumed coverage in simulation |
 
-## 🚀 Quick Start
+## Dashboard
 
-### Installation
+- **Live Globe** shows satellite imagery, mission boundaries and drone telemetry. View 12 hours of wind, gusts and precipitation, with forecast playback and details for a searched location, a map point, the device location or the mission area. The weather request uses a regional grid and the dashboard interpolates the selected-point forecast locally. [Open-Meteo forecast documentation](https://open-meteo.com/en/docs)
+- **Farm Scanner** builds survey routes from field boundaries, estimates battery-constrained sorties and exports QGroundControl plans and coordinate CSV files. An operator can regenerate the remaining route after a battery change.
+- **Live Inspection** reads RGB sample footage, uploaded video frames or the connected camera. It provides apple fruit tracking, soybean canopy and seedling inspection, and frame-quality feedback.
+- **Crop Health** reviews image and video observations and supports georeferenced scouting output when valid location metadata is available.
+- **Drone Control** shows the connection profile, flight telemetry, camera controls, and mission sessions. The recordings document simulator behavior. Field use requires independent checks of the aircraft, operating area and plan.
+
+RGB cues and visible track counts are scouting observations. Field disease confirmation and harvest estimates require ground reference data and calibration.
+
+## Run locally
+
+Use Python 3.11, Node.js 22 or 24, and npm. FFmpeg is needed for downloading and preparing the stock-video samples.
 
 ```bash
-# Clone the repository
 git clone https://github.com/amirtaha-aos/agrivision-pro.git
 cd agrivision-pro
 
-# Setup Backend
-cd backend
-python3 -m venv venv311
-source venv311/bin/activate  # On Windows: venv311\Scripts\activate
-pip install -r requirements.txt
-
-# Start API Server
-uvicorn mavlink_api:app --reload --host 0.0.0.0 --port 8000
+python3.11 -m venv backend/venv311
+backend/venv311/bin/python -m pip install -r backend/requirements.txt
+npm ci --prefix dashboard
+python3.11 start.py
 ```
 
-**Access:**
-- API Docs: http://localhost:8000/docs
-- Dashboard: http://localhost:3000
+On macOS and Linux, the launcher starts all three services and stops them with Ctrl+C.
 
----
+| Service | Local URL |
+| --- | --- |
+| Dashboard | [localhost:3000](http://localhost:3000/) |
+| Live Globe | [localhost:3000/?view=map](http://localhost:3000/?view=map) |
+| Live Inspection | [localhost:3000/?view=live](http://localhost:3000/?view=live) |
+| MAVLink and mission API | [127.0.0.1:8000/docs](http://127.0.0.1:8000/docs) |
+| Image processing API | [127.0.0.1:8001/docs](http://127.0.0.1:8001/docs) |
 
-## 📖 What Does It Do?
+### Models and video samples
 
-### 1. Drone Control
-- ARM/DISARM drone
-- GPS waypoint navigation
-- Real-time telemetry
-- Auto mission execution
-- Supported modes: GUIDED, AUTO, LOITER, RTL, LAND
-
-### 2. AI Disease Detection
-Train custom models on your crops:
+Install the [model and evaluation bundle](https://github.com/amirtaha-aos/agrivision-pro/releases/download/v2026.11.28/AgriVision-Pro-Models.tar.gz) from the repository root to enable the custom orchard and soybean detectors and the field-research classifier.
 
 ```bash
-cd backend
-source venv311/bin/activate
-
-# Download apple disease dataset (9,714 images)
-python3 download_apple_dataset.py
-
-# Fast training (12-16 hours on CPU)
-python3 train_fast_cpu.py
+curl -fLO https://github.com/amirtaha-aos/agrivision-pro/releases/download/v2026.11.28/AgriVision-Pro-Models.tar.gz
+tar -xzf AgriVision-Pro-Models.tar.gz -C backend
+backend/venv311/bin/python backend/fetch_real_videos.py
 ```
 
-**Currently Supported:**
-- 🍎 Apple diseases (healthy, scab, black rot, cedar rust)
-- 🌱 Soybean (coming soon)
+In **Live Inspection**, choose **AgriVision v2 · motion tracking** for apples or the soybean seedling view for overhead seedling imagery. The stock-video installer populates three attributed RGB videos. The checkout also includes one labeled soybean seedling image. Other rows require their original sample assets. See [sample setup and evaluation](REAL_VIDEO_TESTS.md).
 
-### 3. 🍎 Apple Counter & Health Analyzer
-**NEW!** Count apples and analyze each one individually:
+### Tests
+
+With the dependencies and the model bundle installed:
 
 ```bash
-curl -X POST "http://localhost:8000/api/apple/count" \
-  -F "file=@apple_tree.jpg"
+(cd backend && MPLBACKEND=Agg venv311/bin/python -m unittest discover -s tests)
+CI=true npm test --prefix dashboard -- --watchAll=false --runInBand
+npm run build --prefix dashboard
 ```
 
-**Features:**
-- YOLOv8x detection for accurate apple counting
-- Individual apple color detection (red/green/yellow/mixed)
-- Disease detection with 12+ disease database
-- Ripeness analysis
-- Persian + English reports
-- Visual output with color-coded health status
+## Sources and credits
 
-### 4. Farm Health Monitoring
-- Batch process farm images
-- Generate color-coded health maps
-- Get treatment recommendations
-- Track disease progression
-
----
-
-## 🔧 API Usage
-
-### Analyze Farm Images
-
-```bash
-# Single image analysis
-curl -X POST "http://localhost:8000/api/health/analyze?crop_type=apple" \
-  -F "file=@apple_tree.jpg"
-
-# Batch analysis
-curl -X POST "http://localhost:8000/api/health/batch-analyze?crop_type=apple" \
-  -F "files=@image1.jpg" \
-  -F "files=@image2.jpg" \
-  -F "files=@image3.jpg"
-```
-
-**Response:**
-```json
-{
-  "health_percentage": 82.3,
-  "total_detections": 47,
-  "healthy_count": 39,
-  "diseased_count": 8,
-  "diseases": {
-    "apple_scab": 5,
-    "black_rot": 3
-  },
-  "recommendations": [
-    "Apply fungicide to high scab areas",
-    "Prune affected branches"
-  ]
-}
-```
-
-### Count & Analyze Apples
-
-```bash
-curl -X POST "http://localhost:8000/api/apple/count" \
-  -F "file=@orchard.jpg"
-```
-
-**Response:**
-```json
-{
-  "total_apples": 45,
-  "healthy_apples": 38,
-  "unhealthy_apples": 7,
-  "health_percentage": 84.4,
-  "average_health_score": 82.5,
-  "status_text": "Good - خوب",
-  "color_distribution": {
-    "red": 28,
-    "green": 12,
-    "yellow": 5
-  },
-  "disease_summary": {
-    "Apple Scab": 4,
-    "Bruising": 3
-  },
-  "apples": [
-    {
-      "id": 1,
-      "is_healthy": true,
-      "health_score": 95.2,
-      "color": {"color_name": "red", "color_name_persian": "قرمز"},
-      "ripeness": {"ripeness": "ripe", "ripeness_persian": "رسیده"}
-    }
-  ],
-  "visualization": "base64_encoded_image..."
-}
-```
-
-### Control Drone
-
-```python
-import requests
-
-BASE_URL = "http://localhost:8000"
-
-# Get telemetry
-telemetry = requests.get(f"{BASE_URL}/api/telemetry").json()
-
-# ARM drone
-requests.post(f"{BASE_URL}/api/arm")
-
-# Set flight mode
-requests.post(f"{BASE_URL}/api/set-mode", json={"mode": "GUIDED"})
-
-# Move drone
-requests.post(f"{BASE_URL}/api/move", json={
-    "north": 10,  # meters
-    "east": 5,
-    "down": -2,   # negative = up
-    "yaw": 90     # degrees
-})
-```
-
----
-
-## 📁 Project Structure
-
-```
-agrivision-pro/
-├── backend/
-│   ├── mavlink_api.py              # Main API server
-│   ├── crop_health_detector.py     # AI disease detection
-│   ├── apple_health_analyzer.py    # Apple health & color analysis
-│   ├── scientific_apple_detector.py # Research-based detection
-│   ├── train_fast_cpu.py           # Model training
-│   ├── models/                     # Trained models
-│   │   └── apple_disease_detector.pt
-│   └── datasets/                   # Training data
-│       └── apple_disease_yolo/
-│
-├── dashboard/                      # React web interface
-│   └── src/
-│       ├── AgriculturalDroneDashboard.jsx
-│       ├── CropHealthMonitor.jsx
-│       └── api/
-│           └── imageProcessor.js   # Apple counter API
-│
-└── README.md
-```
-
----
-
-## 🎯 Training Custom Models
-
-### Fast Training (Recommended)
-```bash
-python3 train_fast_cpu.py
-```
-- **Time:** 12-16 hours (CPU)
-- **Accuracy:** 85-92% mAP50
-- **Model:** YOLOv8n (6 MB)
-
-### High Accuracy Training
-```bash
-python3 train_custom.py
-```
-- **Time:** 24-48 hours (CPU) / 3-6 hours (GPU)
-- **Accuracy:** 92-96% mAP50
-- **Model:** YOLOv8x (136 MB)
-
-### Monitor Training Progress
-```bash
-# Terminal monitor
-python3 training_monitor.py
-
-# Web dashboard
-python3 training_dashboard.py
-# Open: http://localhost:8001
-```
-
----
-
-## 🛠️ Technology Stack
-
-**Backend:**
-- FastAPI (Web framework)
-- pymavlink (Drone communication)
-- YOLOv8 (AI detection)
-- OpenCV (Image processing)
-- PyTorch (Deep learning)
-
-**Frontend:**
-- React
-- TailwindCSS
-- Chart.js
-
-**Hardware:**
-- ArduPilot/PX4 compatible drones
-- GPS-enabled flight controller
-- Camera for crop monitoring
-
----
-
-## 📊 Performance
-
-| Model | Accuracy | Size | Speed (CPU) |
-|-------|----------|------|-------------|
-| YOLOv8n | 85-92% | 6 MB | ~50 FPS |
-| YOLOv8x | 92-96% | 136 MB | ~15 FPS |
-
----
-
-## 🔍 Common Issues
-
-**"Model not found"**
-```bash
-cd backend
-python3 download_apple_dataset.py
-python3 train_fast_cpu.py
-```
-
-**MAVLink connection timeout**
-- Check drone is powered on
-- Verify serial port: `ls /dev/tty*`
-- Fix permissions: `sudo chmod 666 /dev/ttyUSB0`
-
-**Low detection accuracy**
-- Train on your specific crops
-- Increase image quality
-- Ensure good lighting
-- Adjust confidence threshold
-
----
-
-## 🤝 Contributing
-
-1. Fork the repository
-2. Create your feature branch: `git checkout -b feature/AmazingFeature`
-3. Commit your changes: `git commit -m 'Add AmazingFeature'`
-4. Push to the branch: `git push origin feature/AmazingFeature`
-5. Open a Pull Request
-
----
-
-## 📄 License
-
-This project is licensed under the MIT License.
-
----
-
-## 📧 Contact
-
-- **Issues:** [GitHub Issues](https://github.com/amirtaha-aos/agrivision-pro/issues)
-- **Email:** amirhazzar6@gmail.com 
-
----
-
-## 🙏 Credits
-
-- [Ultralytics YOLOv8](https://github.com/ultralytics/ultralytics)
-- [FastAPI](https://fastapi.tiangolo.com/)
-- [MAVLink](https://mavlink.io/)
-- [PlantVillage Dataset](https://github.com/spMohanty/PlantVillage-Dataset)
-
----
-
-<div align="center">
-
-**Built with ❤️ for Smart Agriculture**
-
-Made by [Amir Taha](https://github.com/amirtaha-aos)
-
-</div>
+- Okanagan apple footage by Everett Bumstead and soybean footage by suellen baker. The demo adds dashboard overlays and editing. [Apple footage](https://www.pexels.com/video/apple-orchard-by-drone-19666848/) · [Soybean footage](https://www.pexels.com/video/soybean-crops-in-the-farmland-6622665/) · [Pexels license](https://www.pexels.com/license/)
+- Québec orchard imagery by Liuyi He, adapted as a scouting contour. [Dataset](https://data.mendeley.com/datasets/np3b29z5z2/1) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+- The Gaspé experiment uses published Québec agricultural parcels. Satellite imagery in the application is attributed on the map. [La Financière agricole du Québec / BDPPAD](https://open.canada.ca/data/en/dataset/1995c916-81e5-4eed-9142-c3763423dfc8) · [Esri World Imagery](https://www.arcgis.com/home/item.html?id=10df2279f9684e4a9f6a7f08febac2a9)
+- Training sources include Apple MOTS for fruit tracking, V-MTL-PlotCounter for soybean seedlings, and AppleLeaf9 and SoyaHealthVision for the field-research classifier. [Apple MOTS](https://zenodo.org/records/5939726) · [V-MTL-PlotCounter](https://github.com/2xuexiao/V-MTL-PlotCounter-Agent) · [AppleLeaf9](https://github.com/JasonYangCode/AppleLeaf9) · [SoyaHealthVision](https://data.mendeley.com/datasets/hkbgh5s3b7/1)

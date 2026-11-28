@@ -1,0 +1,60 @@
+{
+  "simulator": "PX4 SIH sihsim_quadx",
+  "mission_items": 29,
+  "reached": [
+    1,
+    4,
+    6,
+    9,
+    11,
+    14,
+    16,
+    19,
+    21,
+    24,
+    26,
+    27,
+    28
+  ],
+  "landed": true,
+  "home_distance_m": 0.05,
+  "telemetry_rows": 9886,
+  "end_battery": 84,
+  "elapsed_simulated_flight_s": 194.2,
+  "flown_track_distance_m": 508.6,
+  "maximum_altitude_above_home_m": 23.0,
+  "planned_geo_sortie": 1,
+  "px4_mission_finished": true,
+  "swaths": [
+    {
+      "swath": 1,
+      "start_error_m": 0.27,
+      "end_error_m": 0.05
+    },
+    {
+      "swath": 2,
+      "start_error_m": 0.14,
+      "end_error_m": 0.06
+    },
+    {
+      "swath": 3,
+      "start_error_m": 0.12,
+      "end_error_m": 0.09
+    },
+    {
+      "swath": 4,
+      "start_error_m": 0.06,
+      "end_error_m": 0.04
+    },
+    {
+      "swath": 5,
+      "start_error_m": 0.06,
+      "end_error_m": 0.08
+    }
+  ],
+  "log_source": "10_09_35.ulg",
+  "geofence_in_file": true,
+  "geofence_uploaded": false,
+  "qgroundcontrol_plan_import_verified": false,
+  "video_kind": "recorded SITL telemetry replay; no onboard camera stream"
+}

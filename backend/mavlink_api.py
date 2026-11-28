@@ -4,20 +4,23 @@ FastAPI server for dashboard integration with Pixhawk/PX4 via MAVLink
 Supports real-time telemetry streaming, mission control, and image processing
 """
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, UploadFile, File
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel
-from typing import Optional, List
+from typing import Optional, List, Dict
 import asyncio
 import json
+import math
+import os
 import cv2
 import numpy as np
 from datetime import datetime
-from pymavlink import mavutil
+from pymavlink import mavutil, mavwp
 import threading
-import queue
 import base64
+import re
+import time
 try:
     from crop_health_detector import CropHealthDetector
     CROP_HEALTH_AVAILABLE = True
@@ -27,6 +30,13 @@ except ImportError as e:
     CropHealthDetector = None
 from io import BytesIO
 from PIL import Image
+from pathlib import Path
+from functools import lru_cache
+
+from mission_session_store import MissionSessionStore
+
+EARTH_RADIUS_M = 6378137.0
+TELEMETRY_MAX_AGE_SEC = 3.0
 
 # Initialize FastAPI
 app = FastAPI(
@@ -43,6 +53,24 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+def _direct_flight_enabled():
+    return os.environ.get("AGRIVISION_ENABLE_DIRECT_FLIGHT") == "1"
+
+
+@app.middleware("http")
+async def guard_direct_flight(request, call_next):
+    path = request.url.path.rstrip("/")
+    if request.method == "POST" and path == "/api/mission/upload-active":
+        return JSONResponse(status_code=409, content={"detail": "Legacy upload is disabled. Review each sortie in Farm Scanner and import its plan in QGroundControl."})
+    if request.method == "POST" and path.startswith("/api/flight/"):
+        if not _direct_flight_enabled():
+            return JSONResponse(status_code=403, content={"detail": "Direct flight commands are disabled in this review build. Use QGroundControl for flight control."})
+        origin = request.headers.get("origin")
+        if origin and origin not in {"http://localhost:3000", "http://127.0.0.1:3000"}:
+            return JSONResponse(status_code=403, content={"detail": "Untrusted flight-command origin"})
+    return await call_next(request)
+
 
 # =====================================================================
 # MAVLINK CONNECTION MANAGER
@@ -68,14 +96,28 @@ class MAVLinkConnection:
         self.baud = baud
         self.master = None
         self.connected = False
-        self.telemetry_queue = queue.Queue(maxsize=100)
+        self.recv_lock = threading.Lock()
         self.running = False
+        self.gcs_heartbeat_thread = None
+        self.connected_at = None
+        self.last_message_at = None
+        self.last_heartbeat_at = None
+        self._last_telemetry_receipt = None
+        self._last_heartbeat_receipt = None
+        self.autopilot_name = 'UNKNOWN'
+        self.vehicle_type = 'UNKNOWN'
+        self.supported_modes = []
+        self.home_position = None
+        self.last_uploaded_mission = None
         
         # Latest telemetry data
+        self.vehicle_source = None
+        self.position_received_at = None
+        self.battery_received_at = None
         self.telemetry = {
             'gps_status': 'No Fix',
             'satellites': 0,
-            'battery_percentage': 100,
+            'battery_percentage': None,
             'battery_voltage': 0,
             'battery_current': 0,
             'latitude': 0,
@@ -99,24 +141,39 @@ class MAVLinkConnection:
         """
         try:
             print(f"Connecting to flight controller at {self.connection_string}...")
+            gcs_component = mavutil.mavlink.MAV_COMP_ID_MISSIONPLANNER
             
-            if self.connection_string.startswith('udp'):
-                # UDP connection (SITL)
-                self.master = mavutil.mavlink_connection(self.connection_string)
+            if self.connection_string.startswith(('udp', 'tcp')):
+                # Network connection (SITL or MAVLink bridge)
+                self.master = mavutil.mavlink_connection(
+                    self.connection_string,
+                    source_system=255,
+                    source_component=gcs_component,
+                )
             else:
                 # Serial connection (hardware)
                 self.master = mavutil.mavlink_connection(
                     self.connection_string,
-                    baud=self.baud
+                    baud=self.baud,
+                    source_system=255,
+                    source_component=gcs_component,
                 )
             
             # Wait for heartbeat
             print("Waiting for heartbeat...")
-            self.master.wait_heartbeat(timeout=10)
-            
+            heartbeat = self.wait_for_autopilot()
+            if heartbeat is None:
+                raise TimeoutError("No autopilot heartbeat within 10 seconds")
+            self.vehicle_source = (heartbeat.get_srcSystem(), heartbeat.get_srcComponent())
+            self.master.target_system, self.master.target_component = self.vehicle_source
+            self.last_heartbeat_at = datetime.now()
+            self._last_heartbeat_receipt = time.monotonic()
+            self._update_vehicle_profile(heartbeat)
+
             print(f"✓ Connected! System ID: {self.master.target_system}, Component ID: {self.master.target_component}")
             
             self.connected = True
+            self.connected_at = datetime.now()
             
             # Request data streams
             self._request_data_streams()
@@ -125,13 +182,96 @@ class MAVLinkConnection:
             self.running = True
             self.telemetry_thread = threading.Thread(target=self._telemetry_loop, daemon=True)
             self.telemetry_thread.start()
+            self.gcs_heartbeat_thread = threading.Thread(target=self._gcs_heartbeat_loop, daemon=True)
+            self.gcs_heartbeat_thread.start()
             
             return True
             
         except Exception as e:
             print(f"✗ Connection failed: {e}")
-            self.connected = False
+            self.disconnect()
             return False
+
+    def wait_for_autopilot(self, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = max(0, deadline - time.monotonic())
+            msg = self.master.recv_match(type='HEARTBEAT', blocking=True, timeout=remaining)
+            if msg is None:
+                break
+            if (msg.get_srcSystem() > 0 and msg.get_srcComponent() == mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1
+                    and msg.autopilot != mavutil.mavlink.MAV_AUTOPILOT_INVALID
+                    and msg.type != mavutil.mavlink.MAV_TYPE_GCS):
+                return msg
+        return None
+
+    def from_selected_vehicle(self, message):
+        return (message.get_srcSystem(), message.get_srcComponent()) == self.vehicle_source
+
+
+    def _enum_name(self, enum_group, value, default='UNKNOWN'):
+        try:
+            entry = mavutil.mavlink.enums[enum_group][value]
+            return entry.name
+        except Exception:
+            return default
+
+    def _update_vehicle_profile(self, heartbeat_msg):
+        """Infer firmware and airframe details from heartbeat messages."""
+        self.autopilot_name = self._enum_name('MAV_AUTOPILOT', heartbeat_msg.autopilot)
+        self.vehicle_type = self._enum_name('MAV_TYPE', heartbeat_msg.type)
+        try:
+            mode_mapping = self.master.mode_mapping() or {}
+            self.supported_modes = sorted(mode_mapping.keys())
+        except Exception:
+            self.supported_modes = []
+
+    def _resolve_mode_name(self, requested_mode):
+        """Translate user-friendly mode names to the connected autopilot's mode map."""
+        mode_mapping = self.master.mode_mapping() or {}
+        requested = requested_mode.upper()
+        if requested in mode_mapping:
+            return requested
+
+        aliases = {
+            'GUIDED': ['GUIDED', 'OFFBOARD', 'POSCTL', 'LOITER'],
+            'AUTO': ['AUTO', 'AUTO_MISSION', 'MISSION'],
+            'RTL': ['RTL', 'AUTO_RTL', 'RETURN'],
+            'LAND': ['LAND', 'AUTO_LAND'],
+            'TAKEOFF': ['TAKEOFF', 'AUTO_TAKEOFF'],
+            'LOITER': ['LOITER', 'AUTO_LOITER', 'POSCTL', 'HOLD'],
+        }
+
+        for candidate in aliases.get(requested, [requested]):
+            if candidate in mode_mapping:
+                return candidate
+
+        supported = ', '.join(sorted(mode_mapping.keys())) or 'none reported'
+        raise ValueError(
+            f"Mode '{requested_mode}' is not supported by the connected autopilot. Supported modes: {supported}"
+        )
+
+    def _current_origin(self):
+        """Use a real GPS anchor for local mission uploads."""
+        lat = self.telemetry.get('latitude')
+        lon = self.telemetry.get('longitude')
+        if lat and lon and (abs(lat) > 1e-7 or abs(lon) > 1e-7):
+            return {
+                'latitude': float(lat),
+                'longitude': float(lon),
+                'altitude': float(self.telemetry.get('altitude_relative') or self.telemetry.get('altitude') or 0.0),
+            }
+        if self.home_position:
+            return self.home_position.copy()
+        raise RuntimeError("Live GPS origin is not available yet. Wait for a real position fix before uploading a mission.")
+
+    def _offset_meters_to_latlon(self, origin_lat, origin_lon, x_meters, y_meters):
+        """Convert local mission-grid meters to approximate global coordinates."""
+        earth_radius = 6378137.0
+        delta_lat = (y_meters / earth_radius) * (180.0 / np.pi)
+        cos_lat = max(np.cos(np.radians(origin_lat)), 1e-6)
+        delta_lon = (x_meters / (earth_radius * cos_lat)) * (180.0 / np.pi)
+        return origin_lat + delta_lat, origin_lon + delta_lon
     
     def disconnect(self):
         """
@@ -139,6 +279,12 @@ class MAVLinkConnection:
         """
         self.running = False
         self.connected = False
+        self.connected_at = None
+        self.last_message_at = None
+        self.last_heartbeat_at = None
+        self._last_telemetry_receipt = None
+        self._last_heartbeat_receipt = None
+        self.last_uploaded_mission = None
         if self.master:
             self.master.close()
         print("✓ Disconnected from flight controller")
@@ -163,77 +309,112 @@ class MAVLinkConnection:
         """
         while self.running and self.connected:
             try:
-                msg = self.master.recv_match(blocking=True, timeout=1)
+                with self.recv_lock:
+                    msg = self.master.recv_match(blocking=True, timeout=1)
                 
-                if msg is None:
+                if msg is None or not self.from_selected_vehicle(msg):
                     continue
                 
                 msg_type = msg.get_type()
+                received_at = datetime.now()
+                receipt = time.monotonic()
+                telemetry = self.telemetry.copy()
                 
                 # GPS data
                 if msg_type == 'GPS_RAW_INT':
-                    self.telemetry['latitude'] = msg.lat / 1e7
-                    self.telemetry['longitude'] = msg.lon / 1e7
-                    self.telemetry['altitude'] = msg.alt / 1000  # mm to meters
-                    self.telemetry['satellites'] = msg.satellites_visible
+                    telemetry['latitude'] = msg.lat / 1e7
+                    telemetry['longitude'] = msg.lon / 1e7
+                    telemetry['altitude'] = msg.alt / 1000  # mm to meters
+                    telemetry['satellites'] = msg.satellites_visible
                     
                     # GPS fix status
                     gps_fix = msg.fix_type
                     if gps_fix == 0:
-                        self.telemetry['gps_status'] = 'No Fix'
+                        telemetry['gps_status'] = 'No Fix'
                     elif gps_fix == 1:
-                        self.telemetry['gps_status'] = 'No Fix'
+                        telemetry['gps_status'] = 'No Fix'
                     elif gps_fix == 2:
-                        self.telemetry['gps_status'] = '2D Fix'
+                        telemetry['gps_status'] = '2D Fix'
                     elif gps_fix == 3:
-                        self.telemetry['gps_status'] = '3D Fix'
+                        telemetry['gps_status'] = '3D Fix'
                     elif gps_fix >= 4:
-                        self.telemetry['gps_status'] = 'RTK Fixed'
+                        telemetry['gps_status'] = 'RTK Fixed'
                 
                 # Position data
                 elif msg_type == 'GLOBAL_POSITION_INT':
-                    self.telemetry['latitude'] = msg.lat / 1e7
-                    self.telemetry['longitude'] = msg.lon / 1e7
-                    self.telemetry['altitude'] = msg.alt / 1000
-                    self.telemetry['altitude_relative'] = msg.relative_alt / 1000
-                    self.telemetry['ground_speed'] = np.sqrt(msg.vx**2 + msg.vy**2) / 100  # cm/s to m/s
-                    self.telemetry['heading'] = msg.hdg / 100  # centidegrees to degrees
+                    self.position_received_at = receipt
+                    telemetry['latitude'] = msg.lat / 1e7
+                    telemetry['longitude'] = msg.lon / 1e7
+                    telemetry['altitude'] = msg.alt / 1000
+                    telemetry['altitude_relative'] = msg.relative_alt / 1000
+                    telemetry['ground_speed'] = np.sqrt(msg.vx**2 + msg.vy**2) / 100  # cm/s to m/s
+                    telemetry['heading'] = msg.hdg / 100  # centidegrees to degrees
+                    if abs(telemetry['latitude']) > 1e-7 or abs(telemetry['longitude']) > 1e-7:
+                        self.home_position = {
+                            'latitude': telemetry['latitude'],
+                            'longitude': telemetry['longitude'],
+                            'altitude': telemetry['altitude_relative'],
+                        }
                 
                 # Battery data
                 elif msg_type == 'BATTERY_STATUS':
-                    self.telemetry['battery_percentage'] = msg.battery_remaining
-                    self.telemetry['battery_voltage'] = msg.voltages[0] / 1000 if msg.voltages[0] != -1 else 0
-                    self.telemetry['battery_current'] = msg.current_battery / 100 if msg.current_battery != -1 else 0
+                    valid_remaining = 0 <= msg.battery_remaining <= 100
+                    telemetry['battery_percentage'] = msg.battery_remaining if valid_remaining else None
+                    self.battery_received_at = receipt if valid_remaining else None
+                    telemetry['battery_voltage'] = msg.voltages[0] / 1000 if msg.voltages[0] != -1 else 0
+                    telemetry['battery_current'] = msg.current_battery / 100 if msg.current_battery != -1 else 0
                 
                 # Attitude data
                 elif msg_type == 'ATTITUDE':
-                    self.telemetry['roll'] = np.degrees(msg.roll)
-                    self.telemetry['pitch'] = np.degrees(msg.pitch)
-                    self.telemetry['yaw'] = np.degrees(msg.yaw)
+                    telemetry['roll'] = np.degrees(msg.roll)
+                    telemetry['pitch'] = np.degrees(msg.pitch)
+                    telemetry['yaw'] = np.degrees(msg.yaw)
                 
                 # Heartbeat (system status, mode, armed)
                 elif msg_type == 'HEARTBEAT':
-                    self.telemetry['armed'] = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
-                    self.telemetry['mode'] = self._get_mode_string(msg.custom_mode)
-                    self.telemetry['system_status'] = mavutil.mavlink.enums['MAV_STATE'][msg.system_status].name
+                    telemetry['armed'] = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+                    self._update_vehicle_profile(msg)
+                    telemetry['mode'] = self._get_mode_string(msg.custom_mode)
+                    telemetry['system_status'] = mavutil.mavlink.enums['MAV_STATE'][msg.system_status].name
                 
-                # Update timestamp
-                self.telemetry['timestamp'] = datetime.now().isoformat()
-                
-                # Add to queue for WebSocket streaming
-                try:
-                    self.telemetry_queue.put_nowait(self.telemetry.copy())
-                except queue.Full:
-                    pass  # Skip if queue is full
-                    
+                # Publish the whole snapshot only after applying the packet.
+                telemetry['timestamp'] = received_at.isoformat()
+                self.telemetry = telemetry
+                self.last_message_at = received_at
+                self._last_telemetry_receipt = receipt
+                if msg_type == 'HEARTBEAT':
+                    self.last_heartbeat_at = received_at
+                    self._last_heartbeat_receipt = receipt
+
             except Exception as e:
                 print(f"Telemetry error: {e}")
                 continue
+
+    def _gcs_heartbeat_loop(self):
+        """Announce this backend as an active GCS to keep the control link healthy."""
+        while self.running and self.connected:
+            try:
+                self.master.mav.heartbeat_send(
+                    mavutil.mavlink.MAV_TYPE_GCS,
+                    mavutil.mavlink.MAV_AUTOPILOT_INVALID,
+                    0,
+                    0,
+                    mavutil.mavlink.MAV_STATE_ACTIVE,
+                )
+            except Exception as e:
+                print(f"GCS heartbeat error: {e}")
+            time.sleep(1)
     
     def _get_mode_string(self, custom_mode):
         """
-        Convert PX4 custom mode to readable string
+        Convert custom mode to a readable string when possible
         """
+        try:
+            if self.master and getattr(self.master, 'flightmode', None):
+                return str(self.master.flightmode)
+        except Exception:
+            pass
+
         # PX4 mode mapping (simplified)
         px4_modes = {
             0: 'MANUAL',
@@ -258,6 +439,46 @@ class MAVLinkConnection:
         Get latest telemetry data
         """
         return self.telemetry.copy()
+
+    def telemetry_health(self):
+        heartbeat = self._last_heartbeat_receipt
+        telemetry = self._last_telemetry_receipt
+        now = time.monotonic()
+        heartbeat_age = now - heartbeat if heartbeat is not None else None
+        telemetry_age = now - telemetry if telemetry is not None else None
+        return {
+            "heartbeat_age_sec": round(heartbeat_age, 3) if heartbeat_age is not None else None,
+            "telemetry_age_sec": round(telemetry_age, 3) if telemetry_age is not None else None,
+            "telemetry_fresh": all(
+                age is not None and 0 <= age <= TELEMETRY_MAX_AGE_SEC
+                for age in (heartbeat_age, telemetry_age)
+            ),
+        }
+
+    def _relative_altitude(self, snapshot=None):
+        sample = snapshot or self.telemetry
+        relative_altitude = sample.get('altitude_relative')
+        if relative_altitude is None:
+            return float(sample.get('altitude') or 0.0)
+        return float(relative_altitude)
+
+    def _wait_for_telemetry(self, predicate, timeout, description, poll_interval=0.2):
+        deadline = time.time() + timeout
+        last_snapshot = self.get_telemetry()
+        while time.time() < deadline:
+            snapshot = self.get_telemetry()
+            last_snapshot = snapshot
+            if predicate(snapshot):
+                return snapshot
+            time.sleep(poll_interval)
+
+        raise TimeoutError(
+            f"{description} was not confirmed. "
+            f"Last telemetry: mode={last_snapshot.get('mode')}, "
+            f"armed={last_snapshot.get('armed')}, "
+            f"rel_alt={self._relative_altitude(last_snapshot):.2f}m, "
+            f"gps={last_snapshot.get('gps_status')}"
+        )
     
     def arm(self):
         """
@@ -266,8 +487,18 @@ class MAVLinkConnection:
         if not self.connected:
             raise Exception("Not connected to flight controller")
         
-        self.master.arducopter_arm()
-        self.master.motors_armed_wait()
+        self.master.mav.command_long_send(
+            self.master.target_system,
+            self.master.target_component,
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+            0,
+            1, 0, 0, 0, 0, 0, 0
+        )
+        self._wait_for_telemetry(
+            lambda telemetry: bool(telemetry.get('armed')),
+            timeout=10,
+            description="Armed state",
+        )
         print("✓ Drone armed")
         return True
     
@@ -278,8 +509,18 @@ class MAVLinkConnection:
         if not self.connected:
             raise Exception("Not connected to flight controller")
         
-        self.master.arducopter_disarm()
-        self.master.motors_disarmed_wait()
+        self.master.mav.command_long_send(
+            self.master.target_system,
+            self.master.target_component,
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+            0,
+            0, 0, 0, 0, 0, 0, 0
+        )
+        self._wait_for_telemetry(
+            lambda telemetry: not bool(telemetry.get('armed')),
+            timeout=10,
+            description="Disarmed state",
+        )
         print("✓ Drone disarmed")
         return True
     
@@ -293,14 +534,33 @@ class MAVLinkConnection:
         if not self.connected:
             raise Exception("Not connected to flight controller")
         
-        # Get mode ID
-        if mode_name not in self.master.mode_mapping():
-            raise ValueError(f"Invalid mode: {mode_name}")
-        
-        mode_id = self.master.mode_mapping()[mode_name]
+        resolved_mode = self._resolve_mode_name(mode_name)
+        mode_id = self.master.mode_mapping()[resolved_mode]
+        self.master.mav.set_mode_send(
+            self.master.target_system,
+            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+            mode_id,
+        )
         self.master.set_mode(mode_id)
-        print(f"✓ Mode set to {mode_name}")
-        return True
+
+        mode_deadline = time.time() + 8
+        while time.time() < mode_deadline:
+            current_mode = str(
+                getattr(self.master, 'flightmode', None)
+                or self.telemetry.get('mode')
+                or ''
+            ).upper()
+            if current_mode == resolved_mode:
+                print(f"✓ Mode set to {resolved_mode}")
+                return True
+            time.sleep(0.2)
+
+        current_mode = str(
+            getattr(self.master, 'flightmode', None)
+            or self.telemetry.get('mode')
+            or 'UNKNOWN'
+        )
+        raise TimeoutError(f"Flight mode change to {resolved_mode} was not confirmed. Current mode: {current_mode}")
     
     def takeoff(self, altitude):
         """
@@ -311,9 +571,24 @@ class MAVLinkConnection:
         """
         if not self.connected:
             raise Exception("Not connected to flight controller")
+
+        if altitude <= 0:
+            raise ValueError("Takeoff altitude must be greater than 0 meters")
+
+        gps_status = str(self.telemetry.get('gps_status') or 'UNKNOWN')
+        if gps_status in {'No Fix', '2D Fix', 'UNKNOWN'}:
+            raise RuntimeError(
+                f"Takeoff blocked because GPS is not ready for autonomous flight. Current GPS status: {gps_status}"
+            )
         
-        # Set mode to GUIDED
+        # Put the vehicle in the closest supported guided/autonomous control mode.
         self.set_mode('GUIDED')
+
+        if not self.telemetry.get('armed'):
+            self.arm()
+
+        starting_altitude = self._relative_altitude()
+        target_altitude = float(altitude)
         
         # Send takeoff command
         self.master.mav.command_long_send(
@@ -325,9 +600,36 @@ class MAVLinkConnection:
             0, 0,  # params 5-6 (lat, lon)
             altitude  # param 7 (altitude)
         )
-        
-        print(f"✓ Takeoff command sent: {altitude}m")
-        return True
+
+        climb_confirmation_altitude = max(
+            starting_altitude + 0.7,
+            min(target_altitude * 0.25, target_altitude - 0.2),
+        )
+        climb_confirmation_altitude = min(climb_confirmation_altitude, target_altitude)
+        target_confirmation_altitude = max(
+            0.5,
+            target_altitude - max(0.75, target_altitude * 0.15),
+        )
+
+        self._wait_for_telemetry(
+            lambda telemetry: bool(telemetry.get('armed'))
+            and self._relative_altitude(telemetry) >= climb_confirmation_altitude,
+            timeout=20,
+            description=f"Initial climb above {climb_confirmation_altitude:.1f}m",
+        )
+
+        reached_snapshot = self._wait_for_telemetry(
+            lambda telemetry: bool(telemetry.get('armed'))
+            and self._relative_altitude(telemetry) >= target_confirmation_altitude,
+            timeout=max(25, min(60, int(target_altitude * 5))),
+            description=f"Takeoff target altitude near {target_altitude:.1f}m",
+        )
+
+        print(
+            f"✓ Takeoff confirmed: requested={target_altitude:.1f}m, "
+            f"reached={self._relative_altitude(reached_snapshot):.1f}m"
+        )
+        return reached_snapshot
     
     def goto_position(self, lat, lon, alt):
         """
@@ -340,7 +642,8 @@ class MAVLinkConnection:
         """
         if not self.connected:
             raise Exception("Not connected to flight controller")
-        
+
+        self.set_mode('GUIDED')
         self.master.mav.set_position_target_global_int_send(
             0,  # timestamp
             self.master.target_system,
@@ -364,6 +667,11 @@ class MAVLinkConnection:
         """
         if not self.connected:
             raise Exception("Not connected to flight controller")
+
+        current_snapshot = self.get_telemetry()
+        if not current_snapshot.get('armed') and self._relative_altitude(current_snapshot) <= 0.3:
+            print("✓ Vehicle already landed and disarmed")
+            return current_snapshot
         
         self.master.mav.command_long_send(
             self.master.target_system,
@@ -372,9 +680,26 @@ class MAVLinkConnection:
             0,  # confirmation
             0, 0, 0, 0, 0, 0, 0  # params
         )
-        
-        print("✓ Land command sent")
-        return True
+
+        self._wait_for_telemetry(
+            lambda telemetry: str(telemetry.get('mode') or '').upper() == 'LAND'
+            or self._relative_altitude(telemetry) <= max(0.5, self._relative_altitude(current_snapshot) - 0.5),
+            timeout=15,
+            description="Landing descent",
+        )
+
+        landed_snapshot = self._wait_for_telemetry(
+            lambda telemetry: not bool(telemetry.get('armed'))
+            and self._relative_altitude(telemetry) <= 0.3,
+            timeout=60,
+            description="Landing touchdown",
+        )
+
+        print(
+            f"✓ Landing confirmed: rel_alt={self._relative_altitude(landed_snapshot):.1f}m, "
+            f"armed={landed_snapshot.get('armed')}"
+        )
+        return landed_snapshot
     
     def return_to_launch(self):
         """
@@ -387,12 +712,239 @@ class MAVLinkConnection:
         print("✓ RTL activated")
         return True
 
+    def upload_local_mission(self, local_waypoints):
+        """Upload the active mission plan to the connected controller using current GPS as the origin."""
+        if not self.connected:
+            raise Exception("Not connected to flight controller")
+        if not local_waypoints:
+            raise ValueError("No mission waypoints were provided for upload")
+
+        origin = self._current_origin()
+        mission_items = []
+        for waypoint in local_waypoints:
+            if waypoint.get('lat') is not None and waypoint.get('lon') is not None:
+                lat = float(waypoint['lat'])
+                lon = float(waypoint['lon'])
+            else:
+                lat, lon = self._offset_meters_to_latlon(
+                    origin['latitude'],
+                    origin['longitude'],
+                    float(waypoint.get('x', 0.0)),
+                    float(waypoint.get('y', 0.0)),
+                )
+            mission_items.append({
+                'lat': lat,
+                'lon': lon,
+                'alt': float(waypoint.get('z', self.telemetry.get('altitude_relative') or 10.0)),
+            })
+
+        mission_loader = mavwp.MAVWPLoader()
+        mission_loader.add(
+            mavutil.mavlink.MAVLink_mission_item_message(
+                self.master.target_system,
+                self.master.target_component,
+                0,
+                mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT,
+                mavutil.mavlink.MAV_CMD_NAV_WAYPOINT,
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                origin['latitude'],
+                origin['longitude'],
+                0,
+            )
+        )
+
+        for index, item in enumerate(mission_items, start=1):
+            mission_loader.add(
+                mavutil.mavlink.MAVLink_mission_item_message(
+                    self.master.target_system,
+                    self.master.target_component,
+                    index,
+                    mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT,
+                    mavutil.mavlink.MAV_CMD_NAV_WAYPOINT,
+                    0,
+                    1,
+                    0,
+                    2.0,
+                    0,
+                    0,
+                    item['lat'],
+                    item['lon'],
+                    item['alt'],
+                )
+            )
+
+        with self.recv_lock:
+            self.master.waypoint_clear_all_send()
+            time.sleep(0.25)
+            self.master.waypoint_count_send(mission_loader.count())
+
+            for _ in range(mission_loader.count()):
+                request = None
+                observed_types = []
+                request_deadline = time.time() + 5
+                while time.time() < request_deadline:
+                    candidate = self.master.recv_match(
+                        blocking=True,
+                        timeout=min(1, max(request_deadline - time.time(), 0.1))
+                    )
+                    if candidate is None:
+                        continue
+
+                    candidate_type = candidate.get_type()
+                    if candidate_type in {'MISSION_REQUEST_INT', 'MISSION_REQUEST', 'WAYPOINT_REQUEST'}:
+                        request = candidate
+                        break
+
+                    if candidate_type not in observed_types:
+                        observed_types.append(candidate_type)
+
+                if request is None:
+                    observed_text = ', '.join(observed_types) if observed_types else 'none'
+                    raise TimeoutError(
+                        "Mission upload timed out while waiting for waypoint requests. "
+                        f"Observed MAVLink messages during upload: {observed_text}"
+                    )
+
+                seq = int(request.seq)
+                if seq < 0 or seq >= mission_loader.count():
+                    raise RuntimeError(f"Autopilot requested invalid mission sequence {seq}")
+
+                self.master.mav.send(mission_loader.wp(seq))
+
+            ack = None
+            observed_ack_types = []
+            ack_deadline = time.time() + 8
+            while time.time() < ack_deadline:
+                candidate = self.master.recv_match(
+                    blocking=True,
+                    timeout=min(1, max(ack_deadline - time.time(), 0.1))
+                )
+                if candidate is None:
+                    continue
+
+                candidate_type = candidate.get_type()
+                if candidate_type in {'MISSION_ACK', 'WAYPOINT_ACK'}:
+                    ack = candidate
+                    break
+
+                if candidate_type not in observed_ack_types:
+                    observed_ack_types.append(candidate_type)
+
+            if ack is None:
+                observed_text = ', '.join(observed_ack_types) if observed_ack_types else 'none'
+                raise TimeoutError(
+                    "Mission upload finished sending waypoints but no MISSION_ACK arrived. "
+                    f"Observed MAVLink messages after upload: {observed_text}"
+                )
+            if getattr(ack, 'type', None) != mavutil.mavlink.MAV_MISSION_ACCEPTED:
+                ack_type = getattr(ack, 'type', None)
+                raise RuntimeError(f"Mission upload rejected with ACK type {ack_type}")
+
+        self.last_uploaded_mission = {
+            'uploaded_waypoints': len(mission_items),
+            'controller_items': mission_loader.count(),
+            'origin': origin,
+            'first_waypoint': mission_items[0],
+            'last_waypoint': mission_items[-1],
+            'uploaded_at': datetime.now().isoformat(),
+        }
+        print(f"✓ Uploaded {len(mission_items)} mission waypoints")
+        return self.last_uploaded_mission
+
 
 # Global MAVLink instance
 mavlink_conn = None
 
 # Global Crop Health Detector instance
 crop_detector = None
+
+CONNECTION_PROFILES = [
+    {
+        "id": "offline_replay",
+        "label": "Offline Planning",
+        "connection_mode": "offline",
+        "connection_string": None,
+        "baud": None,
+        "description": "Plan missions and review reports without a live flight controller."
+    },
+    {
+        "id": "hardware_usb",
+        "label": "Pixhawk USB",
+        "connection_mode": "hardware",
+        "connection_string": "/dev/ttyACM0",
+        "baud": 57600,
+        "description": "Direct USB serial link to the flight controller."
+    },
+    {
+        "id": "telemetry_radio",
+        "label": "Telemetry Radio",
+        "connection_mode": "hardware",
+        "connection_string": "/dev/ttyUSB0",
+        "baud": 57600,
+        "description": "External telemetry radio or USB serial bridge."
+    },
+    {
+        "id": "px4_sitl",
+        "label": "PX4 SITL / X-Plane (companion)",
+        "connection_mode": "sitl",
+        "connection_string": "udpin:127.0.0.1:14540",
+        "baud": 57600,
+        "description": "PX4 companion port 14540. QGroundControl listens independently on UDP 14550."
+    },
+    {
+        "id": "sitl_local",
+        "label": "Local ArduCopter SITL",
+        "connection_mode": "sitl",
+        "connection_string": "tcp:127.0.0.1:5760",
+        "baud": 57600,
+        "description": "Software-in-the-loop simulator running on this machine."
+    },
+    {
+        "id": "mavlink_router_udp",
+        "label": "MAVLink Router UDP",
+        "connection_mode": "sitl",
+        "connection_string": "udp:127.0.0.1:14550",
+        "baud": 57600,
+        "description": "Local mavlink-router or QGroundControl-compatible UDP endpoint."
+    },
+    {
+        "id": "companion_mavsdk",
+        "label": "Companion MAVSDK",
+        "connection_mode": "hardware",
+        "connection_string": "udp:127.0.0.1:14540",
+        "baud": 57600,
+        "description": "Companion-computer sidecar endpoint used by MAVSDK/PixEagle-style stacks."
+    }
+]
+
+
+def _infer_connection_mode(connection_string: Optional[str]) -> str:
+    if not connection_string:
+        return "offline"
+    if connection_string.startswith(("udp:", "udpin:", "udpout:", "tcp:", "tcpin:")):
+        return "sitl"
+    if connection_string.startswith("/dev/"):
+        return "hardware"
+    return "custom"
+
+
+def _offset_meters_to_latlon(origin_lat: float, origin_lon: float, north_m: float, east_m: float):
+    delta_lat = (north_m / EARTH_RADIUS_M) * (180.0 / math.pi)
+    cos_lat = max(math.cos(math.radians(origin_lat)), 1e-6)
+    delta_lon = (east_m / (EARTH_RADIUS_M * cos_lat)) * (180.0 / math.pi)
+    return origin_lat + delta_lat, origin_lon + delta_lon
+
+
+def _body_to_ned(forward_m: float, right_m: float, heading_deg: float):
+    heading_rad = math.radians(heading_deg)
+    north = forward_m * math.cos(heading_rad) - right_m * math.sin(heading_rad)
+    east = forward_m * math.sin(heading_rad) + right_m * math.cos(heading_rad)
+    return north, east
 
 # =====================================================================
 # PYDANTIC MODELS
@@ -413,6 +965,20 @@ class WaypointCommand(BaseModel):
     latitude: float
     longitude: float
     altitude: float
+
+class SmartNavigateCommand(BaseModel):
+    frame: str = "body"  # body, offset/ned, or global
+    forward: Optional[float] = 0
+    right: Optional[float] = 0
+    north: Optional[float] = 0
+    east: Optional[float] = 0
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    altitude: Optional[float] = None
+    altitude_delta: Optional[float] = 0
+    maintain_altitude: bool = True
+    max_distance_m: float = 120
+    execute: bool = False
 
 # =====================================================================
 # API ENDPOINTS
@@ -470,6 +1036,17 @@ async def root():
 
 # ===== CONNECTION ENDPOINTS =====
 
+@app.get("/api/connection/profiles")
+async def get_connection_profiles():
+    """
+    Return the supported connection profiles so the UI can stay honest about
+    whether the operator selected hardware, SITL, or an offline workflow.
+    """
+    return {
+        "success": True,
+        "profiles": CONNECTION_PROFILES
+    }
+
 @app.post("/api/connection/connect")
 async def connect_mavlink(connection_string: str = '/dev/ttyACM0', baud: int = 57600):
     """
@@ -498,7 +1075,12 @@ async def connect_mavlink(connection_string: str = '/dev/ttyACM0', baud: int = 5
                 "status": "success",
                 "message": "Connected to flight controller",
                 "connection": connection_string,
-                "system_id": mavlink_conn.master.target_system
+                "system_id": mavlink_conn.master.target_system,
+                "connection_mode": _infer_connection_mode(connection_string),
+                "baud": baud,
+                "autopilot": mavlink_conn.autopilot_name,
+                "vehicle_type": mavlink_conn.vehicle_type,
+                "supported_modes": mavlink_conn.supported_modes,
             }
         else:
             return {"status": "error", "message": "Connection failed"}
@@ -535,11 +1117,28 @@ async def connection_status():
     if mavlink_conn and mavlink_conn.connected:
         return {
             "connected": True,
+            "connection_mode": _infer_connection_mode(mavlink_conn.connection_string),
             "connection_string": mavlink_conn.connection_string,
-            "system_id": mavlink_conn.master.target_system
+            "baud": mavlink_conn.baud,
+            "system_id": mavlink_conn.master.target_system,
+            "autopilot": mavlink_conn.autopilot_name,
+            "vehicle_type": mavlink_conn.vehicle_type,
+            "supported_modes": mavlink_conn.supported_modes,
+            "connected_at": mavlink_conn.connected_at.isoformat() if mavlink_conn.connected_at else None,
+            "last_heartbeat_at": mavlink_conn.last_heartbeat_at.isoformat() if mavlink_conn.last_heartbeat_at else None,
+            "last_telemetry_at": mavlink_conn.last_message_at.isoformat() if mavlink_conn.last_message_at else None,
+            **mavlink_conn.telemetry_health(),
+            "direct_flight_enabled": _direct_flight_enabled(),
+            "home_position": mavlink_conn.home_position,
+            "last_uploaded_mission": mavlink_conn.last_uploaded_mission,
         }
     else:
-        return {"connected": False}
+        return {
+            "connected": False,
+            "connection_mode": "offline",
+            "telemetry_fresh": False,
+            "direct_flight_enabled": _direct_flight_enabled(),
+        }
 
 # ===== TELEMETRY ENDPOINTS =====
 
@@ -556,7 +1155,10 @@ async def get_telemetry():
             "connected": False
         }
     
-    return mavlink_conn.get_telemetry()
+    data = mavlink_conn.get_telemetry()
+    stamps = (mavlink_conn.position_received_at, mavlink_conn.battery_received_at)
+    data['battery_position_age_seconds'] = time.monotonic() - min(stamps) if all(t is not None for t in stamps) else None
+    return data
 
 @app.websocket("/ws/telemetry")
 async def telemetry_websocket(websocket: WebSocket):
@@ -570,14 +1172,9 @@ async def telemetry_websocket(websocket: WebSocket):
     
     try:
         while True:
-            if mavlink_conn and mavlink_conn.connected:
-                try:
-                    # Get telemetry from queue (non-blocking)
-                    telemetry = mavlink_conn.telemetry_queue.get_nowait()
-                    await websocket.send_json(telemetry)
-                except queue.Empty:
-                    # No new data, send latest
-                    await websocket.send_json(mavlink_conn.get_telemetry())
+            connection = mavlink_conn
+            if connection and connection.connected:
+                await websocket.send_json(connection.get_telemetry())
             else:
                 # Not connected
                 await websocket.send_json({
@@ -637,8 +1234,18 @@ async def takeoff(altitude: float = 10.0):
         raise HTTPException(status_code=400, detail="Not connected")
     
     try:
-        mavlink_conn.takeoff(altitude)
-        return {"status": "success", "message": f"Takeoff to {altitude}m initiated"}
+        reached_snapshot = mavlink_conn.takeoff(altitude)
+        return {
+            "status": "success",
+            "message": f"Takeoff to {altitude}m confirmed",
+            "telemetry": {
+                "mode": reached_snapshot.get("mode"),
+                "armed": reached_snapshot.get("armed"),
+                "gps_status": reached_snapshot.get("gps_status"),
+                "altitude_relative": reached_snapshot.get("altitude_relative"),
+                "ground_speed": reached_snapshot.get("ground_speed"),
+            },
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -653,8 +1260,18 @@ async def land():
         raise HTTPException(status_code=400, detail="Not connected")
     
     try:
-        mavlink_conn.land()
-        return {"status": "success", "message": "Landing initiated"}
+        landed_snapshot = mavlink_conn.land()
+        return {
+            "status": "success",
+            "message": "Landing confirmed",
+            "telemetry": {
+                "mode": landed_snapshot.get("mode"),
+                "armed": landed_snapshot.get("armed"),
+                "gps_status": landed_snapshot.get("gps_status"),
+                "altitude_relative": landed_snapshot.get("altitude_relative"),
+                "ground_speed": landed_snapshot.get("ground_speed"),
+            },
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -697,6 +1314,114 @@ async def goto_position(waypoint: WaypointCommand):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
+@app.post("/api/flight/smart-navigate")
+async def smart_navigate(command: SmartNavigateCommand):
+    """
+    Convert body-frame, NED offset, or global navigation inputs into a safe GPS
+    target. Inspired by DroneSphere's unified navigation tool, but kept
+    deterministic for flight-safety review.
+    """
+    global mavlink_conn
+
+    if not mavlink_conn or not mavlink_conn.connected:
+        raise HTTPException(status_code=400, detail="Not connected")
+
+    telemetry = mavlink_conn.get_telemetry()
+    current_lat = float(telemetry.get("latitude") or 0.0)
+    current_lon = float(telemetry.get("longitude") or 0.0)
+    current_alt = float(telemetry.get("altitude_relative") or telemetry.get("altitude") or 0.0)
+    heading = float(telemetry.get("heading") or telemetry.get("yaw") or 0.0)
+
+    if abs(current_lat) <= 1e-7 and abs(current_lon) <= 1e-7:
+        raise HTTPException(status_code=400, detail="Live GPS position is required for smart navigation")
+
+    frame = (command.frame or "body").lower()
+    max_distance = max(1.0, min(float(command.max_distance_m or 120), 500.0))
+    north_m = 0.0
+    east_m = 0.0
+
+    if frame in ("body", "relative_body"):
+        north_m, east_m = _body_to_ned(
+            float(command.forward or 0.0),
+            float(command.right or 0.0),
+            heading,
+        )
+        target_lat, target_lon = _offset_meters_to_latlon(current_lat, current_lon, north_m, east_m)
+    elif frame in ("offset", "ned", "local"):
+        north_m = float(command.north or 0.0)
+        east_m = float(command.east or 0.0)
+        target_lat, target_lon = _offset_meters_to_latlon(current_lat, current_lon, north_m, east_m)
+    elif frame in ("global", "gps"):
+        if command.latitude is None or command.longitude is None:
+            raise HTTPException(status_code=400, detail="Global navigation requires latitude and longitude")
+        target_lat = float(command.latitude)
+        target_lon = float(command.longitude)
+        north_m = (math.radians(target_lat - current_lat) * EARTH_RADIUS_M)
+        east_m = (
+            math.radians(target_lon - current_lon)
+            * EARTH_RADIUS_M
+            * math.cos(math.radians(current_lat))
+        )
+    else:
+        raise HTTPException(status_code=400, detail="frame must be one of: body, offset, ned, global")
+
+    if not (-90 <= target_lat <= 90 and -180 <= target_lon <= 180):
+        raise HTTPException(status_code=400, detail="Target latitude/longitude is invalid")
+
+    distance_m = math.hypot(north_m, east_m)
+    if distance_m > max_distance:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Requested move is {distance_m:.1f}m, above the {max_distance:.1f}m safety limit"
+        )
+
+    if command.altitude is not None:
+        target_alt = float(command.altitude)
+    elif command.maintain_altitude:
+        target_alt = current_alt
+    else:
+        target_alt = current_alt + float(command.altitude_delta or 0.0)
+
+    if not (0 <= target_alt <= 120):
+        raise HTTPException(status_code=400, detail="Target altitude must be between 0m and 120m")
+
+    result = {
+        "status": "preview",
+        "frame": frame,
+        "execute": command.execute,
+        "current": {
+            "latitude": current_lat,
+            "longitude": current_lon,
+            "altitude": current_alt,
+            "heading": heading,
+        },
+        "offset": {
+            "north_m": round(north_m, 3),
+            "east_m": round(east_m, 3),
+            "distance_m": round(distance_m, 3),
+        },
+        "target": {
+            "latitude": target_lat,
+            "longitude": target_lon,
+            "altitude": target_alt,
+        },
+        "safety": {
+            "max_distance_m": max_distance,
+            "altitude_limit_m": 120,
+            "telemetry_fresh": mavlink_conn.telemetry_health()["telemetry_fresh"],
+        },
+    }
+
+    if command.execute:
+        if not result["safety"]["telemetry_fresh"]:
+            raise HTTPException(status_code=400, detail="Telemetry is stale; refresh the controller link before executing")
+        mavlink_conn.goto_position(target_lat, target_lon, target_alt)
+        result["status"] = "executed"
+        result["message"] = f"Smart navigation target sent: {target_lat:.7f}, {target_lon:.7f} at {target_alt:.1f}m"
+
+    return result
+
 @app.post("/api/flight/mode")
 async def set_mode(mode: str):
     """
@@ -712,6 +1437,37 @@ async def set_mode(mode: str):
     try:
         mavlink_conn.set_mode(mode.upper())
         return {"status": "success", "message": f"Mode set to {mode}"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/mission/upload-active")
+async def upload_active_mission():
+    """Upload the currently planned farm mission to the connected autopilot."""
+    global mavlink_conn, farm_mission
+
+    if not mavlink_conn or not mavlink_conn.connected:
+        raise HTTPException(status_code=400, detail="Not connected")
+    if not MISSION_CONTROLLER_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Mission controller not available")
+
+    farm_mission = _get_active_mission_or_400()
+
+    waypoints = farm_mission.mission_data.get("waypoints", [])
+    if not waypoints:
+        raise HTTPException(status_code=400, detail="The active mission has no waypoints to upload")
+
+    try:
+        upload_summary = mavlink_conn.upload_local_mission(waypoints)
+        return {
+            "status": "success",
+            "uploaded_waypoints": upload_summary["uploaded_waypoints"],
+            "origin": upload_summary["origin"],
+            "first_waypoint": upload_summary["first_waypoint"],
+            "last_waypoint": upload_summary["last_waypoint"],
+            "uploaded_at": upload_summary["uploaded_at"],
+            "recommended_mode": "AUTO",
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -877,11 +1633,17 @@ async def get_model_info():
         "models": {
             "apple": {
                 "loaded": crop_detector.models['apple'] is not None,
-                "classes": crop_detector.disease_classes['apple']
+                "classes": crop_detector.disease_classes['apple'],
+                "engine": crop_detector.model_metadata['apple']['engine'],
+                "domain_specific": crop_detector.model_metadata['apple']['domain_specific'],
+                "model_path": crop_detector.model_metadata['apple']['model_path']
             },
             "soybean": {
                 "loaded": crop_detector.models['soybean'] is not None,
-                "classes": crop_detector.disease_classes['soybean']
+                "classes": crop_detector.disease_classes['soybean'],
+                "engine": crop_detector.model_metadata['soybean']['engine'],
+                "domain_specific": crop_detector.model_metadata['soybean']['domain_specific'],
+                "model_path": crop_detector.model_metadata['soybean']['model_path']
             }
         }
     }
@@ -1230,6 +1992,15 @@ async def analyze_crop_scientific(
 
         # Analyze
         results = scientific_detector.analyze_image(image)
+        summary = results['summary']
+        recommendations = results['recommendations']
+        if results['health_metrics'].get('error'):
+            summary = {
+                **summary,
+                'status': 'No plant material detected',
+                'message': 'No reliable plant material was detected; reacquire a crop-focused image before interpreting health.'
+            }
+            recommendations = [summary['message']]
 
         # Encode visualization
         _, buffer = cv2.imencode('.jpg', results['visualization'])
@@ -1243,8 +2014,8 @@ async def analyze_crop_scientific(
             'diseases': results['diseases'],
             'pests': results['pests'],
             'leaf_conditions': results['leaf_conditions'],
-            'recommendations': results['recommendations'],
-            'summary': results['summary'],
+            'recommendations': recommendations,
+            'summary': summary,
             'visualization': vis_base64
         }
 
@@ -1311,17 +2082,12 @@ async def get_detection_methods():
 # APPLE COUNTING ENDPOINT (YOLO + Comprehensive Analysis)
 # =====================================================================
 
-# Initialize dedicated apple counter model (uses COCO pretrained for fruit detection)
-try:
+@lru_cache(maxsize=1)
+def load_legacy_apple_counter():
+    """Load the optional COCO apple counter only when its endpoint is used."""
     from ultralytics import YOLO
-    # Use YOLOv8x for maximum accuracy - COCO class 47 = apple
-    apple_counter_model = YOLO('yolov8x.pt')
-    APPLE_COUNTER_AVAILABLE = True
-    print("✓ Apple counter model initialized (YOLOv8x COCO)")
-except Exception as e:
-    print(f"Warning: Apple counter model not available: {e}")
-    APPLE_COUNTER_AVAILABLE = False
-    apple_counter_model = None
+    return YOLO('yolov8x.pt')
+
 
 # Initialize comprehensive apple health analyzer
 try:
@@ -1352,8 +2118,8 @@ async def count_apples(file: UploadFile = File(...)):
             - Recommendations
         - visualization: Base64 encoded image with annotations
     """
-    if not APPLE_COUNTER_AVAILABLE or apple_counter_model is None:
-        raise HTTPException(status_code=503, detail="Apple counter not available. Please install ultralytics.")
+    if not APPLE_ANALYZER_AVAILABLE or apple_analyzer is None:
+        raise HTTPException(status_code=503, detail="Apple surface analysis is unavailable")
 
     try:
         # Read image
@@ -1364,16 +2130,19 @@ async def count_apples(file: UploadFile = File(...)):
         if image is None:
             raise HTTPException(status_code=400, detail="Invalid image file")
 
-        # COCO class IDs for fruits we want to detect
-        FRUIT_CLASSES = [47, 49]  # 47 = apple, 49 = orange
         APPLE_CLASS = 47
+
+        try:
+            apple_counter_model = load_legacy_apple_counter()
+        except Exception as error:
+            raise HTTPException(status_code=503, detail="Legacy apple counter weights are unavailable") from error
 
         # Run YOLO detection with optimized parameters for counting
         results = apple_counter_model(
             image,
             conf=0.15,           # Very low confidence to catch all apples
             iou=0.3,             # Low IoU to prevent merging nearby apples
-            classes=FRUIT_CLASSES,  # Only detect fruits
+            classes=[APPLE_CLASS],
             imgsz=1280,          # Large image for better small object detection
             max_det=500,         # Allow many detections
             verbose=False
@@ -1388,6 +2157,8 @@ async def count_apples(file: UploadFile = File(...)):
                 confidence = float(box.conf[0])
                 bbox = box.xyxy[0].cpu().numpy()
 
+                if cls_id != APPLE_CLASS or bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+                    continue
                 detections.append({
                     'class_id': cls_id,
                     'confidence': confidence,
@@ -1422,21 +2193,10 @@ async def count_apples(file: UploadFile = File(...)):
                                  max(0, x1):min(image.shape[1], x2)]
 
             # Perform comprehensive analysis
-            if APPLE_ANALYZER_AVAILABLE and apple_analyzer and apple_region.size > 0:
-                analysis = apple_analyzer.comprehensive_analysis(apple_region, apple_id=i+1)
-            else:
-                # Fallback simple analysis
-                analysis = {
-                    'apple_id': i + 1,
-                    'is_healthy': True,
-                    'health_score': 80.0,
-                    'health_status': 'good',
-                    'color': {'color_name': 'unknown', 'percentages': {}},
-                    'diseases': [],
-                    'texture': {'texture_quality': 'unknown'},
-                    'ripeness': {'ripeness': 'unknown'},
-                    'recommendations': []
-                }
+            if not apple_region.size:
+                total_apples -= 1
+                continue
+            analysis = apple_analyzer.comprehensive_analysis(apple_region, apple_id=i+1)
 
             # Update counts
             if analysis['is_healthy']:
@@ -1485,13 +2245,20 @@ async def count_apples(file: UploadFile = File(...)):
         # Calculate overall health
         if total_apples > 0:
             avg_health = sum(a['health_score'] for a in apples_detailed) / total_apples
-            health_percentage = (healthy_count / total_apples) * 100
+            healthy_ratio = (healthy_count / total_apples) * 100
+            # The dashboard uses health_percentage as the headline health
+            # score. Keep the count-based ratio separately so one fair apple
+            # does not render as 0% health.
+            health_percentage = avg_health
         else:
-            avg_health = 100
-            health_percentage = 100
+            avg_health = 0
+            health_percentage = 0
+            healthy_ratio = 0
 
         # Get status text
-        if avg_health >= 90:
+        if total_apples == 0:
+            status_text = "No apples detected"
+        elif avg_health >= 90:
             status_text = "Excellent"
         elif avg_health >= 75:
             status_text = "Good"
@@ -1553,11 +2320,15 @@ async def count_apples(file: UploadFile = File(...)):
             'healthy_apples': healthy_count,
             'unhealthy_apples': unhealthy_count,
             'health_percentage': float(health_percentage),
+            'healthy_ratio': float(healthy_ratio),
             'average_health_score': float(avg_health),
             'status_text': status_text,
             'color_distribution': color_counts,
             'disease_summary': disease_summary,
             'apples': apples_detailed,
+            'warnings': [] if total_apples > 0 else [
+                'No apples were detected in this image. Use a closer, sharper orchard image before interpreting health.'
+            ],
             'visualization': vis_base64
         }
 
@@ -1581,6 +2352,200 @@ except ImportError as e:
 
 # Global mission controller instance
 farm_mission = None
+mission_store = MissionSessionStore(Path(__file__).parent / "data" / "mission_sessions")
+mission_capture_root = Path(__file__).parent / "data" / "mission_captures"
+mission_capture_root.mkdir(parents=True, exist_ok=True)
+
+
+def _hydrate_active_mission():
+    """Load the currently active mission session from persistent storage."""
+    global farm_mission
+
+    if farm_mission is not None:
+        return farm_mission
+
+    active_session_id = mission_store.get_active_session_id()
+    if not active_session_id:
+        return None
+
+    try:
+        farm_mission = mission_store.load(active_session_id)
+    except FileNotFoundError:
+        mission_store.clear_active_session()
+        farm_mission = None
+
+    return farm_mission
+
+
+def _get_active_mission_or_400():
+    mission = _hydrate_active_mission()
+    if mission is None:
+        raise HTTPException(status_code=400, detail="No active mission. Plan mission first.")
+    return mission
+
+
+def _persist_active_mission():
+    """Persist the in-memory mission and mark it as active."""
+    global farm_mission
+
+    if farm_mission is None:
+        return
+
+    snapshot = mission_store.save(farm_mission)
+    mission_store.set_active_session_id(snapshot["mission_data"]["mission_id"])
+
+
+def _safe_capture_filename(original_name: Optional[str], fallback_stem: str) -> str:
+    suffix = Path(original_name or "").suffix.lower()
+    if suffix not in {".jpg", ".jpeg", ".png"}:
+        suffix = ".jpg"
+
+    stem = Path(original_name or fallback_stem).stem
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip("-._") or fallback_stem
+    return f"{stem}{suffix}"
+
+
+def _store_capture_artifact(session_id: str, filename: str, payload: bytes) -> str:
+    session_dir = mission_capture_root / session_id
+    session_dir.mkdir(parents=True, exist_ok=True)
+    artifact_path = session_dir / filename
+    artifact_path.write_bytes(payload)
+    return str(artifact_path)
+
+
+def _parse_live_capture_metadata(raw_metadata: str) -> Dict:
+    try:
+        payload = json.loads(raw_metadata)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid live capture metadata JSON: {exc}") from exc
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Live capture metadata must be a JSON object")
+
+    telemetry = payload.get("telemetry", {})
+    gps_location = payload.get("gps_location", {})
+
+    lat = gps_location.get("lat", telemetry.get("latitude"))
+    lon = gps_location.get("lon", telemetry.get("longitude"))
+
+    if lat is None or lon is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Live capture requires telemetry latitude and longitude so the frame can be georeferenced."
+        )
+
+    try:
+        lat = float(lat)
+        lon = float(lon)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Live capture latitude/longitude must be numeric") from exc
+
+    if lat == 0.0 and lon == 0.0:
+        raise HTTPException(
+            status_code=400,
+            detail="Live capture received a zeroed GPS position. Wait for a real fix before storing frames."
+        )
+
+    payload["gps_location"] = {
+        "x": lon,
+        "y": lat,
+        "lat": lat,
+        "lon": lon,
+        "altitude": telemetry.get("altitude")
+    }
+    payload["telemetry"] = telemetry if isinstance(telemetry, dict) else {}
+    return payload
+
+
+def _parse_mission_metadata(raw_metadata: bytes, files: List[UploadFile]) -> Dict:
+    """
+    Parse mission capture metadata and align it with uploaded files.
+
+    Accepted JSON formats:
+    1. {"coordinate_system":"latlon","captures":[...]}
+    2. [{...}, {...}]
+
+    Each capture supports either:
+    - {"filename":"a.jpg","lat":..,"lon":..,"timestamp":"..."}
+    - {"filename":"a.jpg","x":..,"y":..,"timestamp":"..."}
+    """
+    try:
+        payload = json.loads(raw_metadata.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid metadata JSON: {exc}") from exc
+
+    if isinstance(payload, dict):
+        captures = payload.get("captures", [])
+        coordinate_system = payload.get("coordinate_system", "grid_meters")
+    elif isinstance(payload, list):
+        captures = payload
+        coordinate_system = "grid_meters"
+    else:
+        raise HTTPException(status_code=400, detail="Metadata must be a JSON object or array")
+
+    if not captures:
+        raise HTTPException(status_code=400, detail="Metadata file does not contain any captures")
+
+    normalized_captures = []
+    for index, capture in enumerate(captures):
+        if not isinstance(capture, dict):
+            raise HTTPException(status_code=400, detail=f"Capture #{index + 1} must be an object")
+
+        filename = capture.get("filename")
+        timestamp = capture.get("timestamp")
+
+        if "lat" in capture and "lon" in capture:
+            normalized_captures.append({
+                "filename": filename,
+                "timestamp": timestamp,
+                "gps_location": {
+                    "x": float(capture["lon"]),
+                    "y": float(capture["lat"]),
+                    "lat": float(capture["lat"]),
+                    "lon": float(capture["lon"])
+                },
+                "coordinate_system": "latlon"
+            })
+        elif "x" in capture and "y" in capture:
+            normalized_captures.append({
+                "filename": filename,
+                "timestamp": timestamp,
+                "gps_location": {
+                    "x": float(capture["x"]),
+                    "y": float(capture["y"])
+                },
+                "coordinate_system": coordinate_system
+            })
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Capture #{index + 1} must contain either lat/lon or x/y coordinates"
+            )
+
+    captures_by_name = {
+        capture["filename"]: capture for capture in normalized_captures if capture.get("filename")
+    }
+    ordered_without_name = [capture for capture in normalized_captures if not capture.get("filename")]
+
+    aligned_captures = []
+    unnamed_index = 0
+    for file in files:
+        if file.filename in captures_by_name:
+            aligned_captures.append(captures_by_name[file.filename])
+        elif unnamed_index < len(ordered_without_name):
+            aligned_captures.append(ordered_without_name[unnamed_index])
+            unnamed_index += 1
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Missing GPS metadata for uploaded file: {file.filename}"
+            )
+
+    effective_coordinate_system = aligned_captures[0].get("coordinate_system", coordinate_system)
+    return {
+        "captures": aligned_captures,
+        "coordinate_system": effective_coordinate_system
+    }
 
 
 @app.post("/api/mission/plan")
@@ -1589,7 +2554,8 @@ async def plan_farm_mission(
     crop_type: str = "apple",
     tree_spacing: float = 5.0,
     flight_altitude: float = 15.0,
-    overlap: float = 0.3
+    overlap: float = 0.3,
+    farm_polygon: Optional[str] = None
 ):
     """
     Plan automated farm scanning mission
@@ -1607,20 +2573,100 @@ async def plan_farm_mission(
         raise HTTPException(status_code=503, detail="Mission controller not available")
 
     global farm_mission
-    farm_mission = FarmMissionController(crop_type=crop_type)
+
+    polygon_gps = []
+    if farm_polygon:
+        try:
+            parsed_polygon = json.loads(farm_polygon)
+            if isinstance(parsed_polygon, dict):
+                parsed_polygon = parsed_polygon.get("coordinates") or parsed_polygon.get("polygon") or []
+            polygon_gps = [
+                {"lat": float(point["lat"]), "lon": float(point["lon"])}
+                for point in parsed_polygon
+            ]
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid farm polygon JSON: {exc}")
+
+    if len(polygon_gps) < 3:
+        raise HTTPException(status_code=400, detail="A farm boundary with at least three GPS points is required.")
 
     farm_params = {
         "hectares": hectares,
         "tree_spacing": tree_spacing,
         "flight_altitude": flight_altitude,
-        "overlap": overlap
+        "overlap": overlap,
+        "polygon_gps": polygon_gps
     }
 
-    mission_plan = farm_mission.plan_mission(farm_params)
+    try:
+        controller = FarmMissionController(crop_type=crop_type)
+        mission_plan = controller.plan_mission(farm_params)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    farm_mission = controller
+    _persist_active_mission()
 
     return {
         "success": True,
-        "mission_plan": mission_plan
+        "mission_plan": mission_plan,
+        "session_id": mission_plan["mission_id"]
+    }
+
+
+@app.get("/api/mission/sessions")
+async def list_mission_sessions():
+    """List persisted mission sessions so the UI can browse mission history."""
+    return {
+        "success": True,
+        "active_session_id": mission_store.get_active_session_id(),
+        "sessions": mission_store.list_sessions()
+    }
+
+
+@app.post("/api/mission/sessions/{session_id}/activate")
+async def activate_mission_session(session_id: str):
+    """Activate a stored mission session for reports, exports, or continued ingestion."""
+    global farm_mission
+
+    try:
+        farm_mission = mission_store.load(session_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Mission session not found: {session_id}")
+
+    mission_store.set_active_session_id(session_id)
+
+    return {
+        "success": True,
+        "active_session_id": session_id,
+        "summary": {
+            "crop_type": farm_mission.crop_type,
+            "total_trees": farm_mission.mission_data["total_trees"],
+            "processed_images": farm_mission.mission_data["processed_images"]
+        }
+    }
+
+
+@app.get("/api/mission/sessions/{session_id}")
+async def get_mission_session(session_id: str):
+    """Fetch a stored mission session report without switching the active mission."""
+    try:
+        mission = mission_store.load(session_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Mission session not found: {session_id}")
+
+    report = mission.generate_mission_report()
+    mission_data = mission.mission_data
+    if mission.crop_type == "apple":
+        mission_data = {**mission_data, "image_log": report["image_log"]}
+
+    return {
+        "success": True,
+        "session_id": session_id,
+        "report": report,
+        "snapshot": {
+            "crop_type": mission.crop_type,
+            "mission_data": mission_data,
+        }
     }
 
 
@@ -1628,7 +2674,8 @@ async def plan_farm_mission(
 async def process_mission_image(
     file: UploadFile = File(...),
     gps_x: float = 0.0,
-    gps_y: float = 0.0
+    gps_y: float = 0.0,
+    timestamp: Optional[str] = None
 ):
     """
     Process a single image captured during mission
@@ -1636,8 +2683,12 @@ async def process_mission_image(
 
     Returns tree count and health data for this image
     """
-    if not MISSION_CONTROLLER_AVAILABLE or farm_mission is None:
-        raise HTTPException(status_code=400, detail="No active mission. Plan mission first.")
+    global farm_mission
+
+    if not MISSION_CONTROLLER_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Mission controller not available")
+
+    farm_mission = _get_active_mission_or_400()
 
     try:
         # Read image
@@ -1650,34 +2701,185 @@ async def process_mission_image(
 
         # Process image
         gps_location = {"x": gps_x, "y": gps_y}
-        result = farm_mission.process_captured_image(image, gps_location)
+        farm_mission.configure_capture_source(
+            spatial_quality="real_metadata",
+            coordinate_system="grid_meters"
+        )
+
+        result = farm_mission.process_captured_image(
+            image,
+            gps_location,
+            capture_metadata={
+                "filename": file.filename,
+                "timestamp": timestamp,
+                "position_source": "real_metadata"
+            }
+        )
+        _persist_active_mission()
 
         return {
             "success": True,
+            "session_id": farm_mission.mission_data["mission_id"],
             "trees_found": result["trees_found"],
             "total_trees_so_far": farm_mission.mission_data["total_trees"],
-            "trees": result["trees"]
+            "trees": result["trees"],
+            "visible_canopy_candidates": result.get("visible_canopy_candidates"),
+            "total_canopy_candidates": result.get("total_canopy_candidates"),
         }
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Image processing failed: {str(e)}")
 
 
-@app.post("/api/mission/batch-process")
-async def batch_process_mission_images(
-    files: List[UploadFile] = File(...)
+@app.post("/api/mission/live-capture")
+async def capture_live_mission_frame(
+    file: UploadFile = File(...),
+    metadata: str = Form(...)
 ):
     """
-    Process multiple images from a farm scanning mission
-    Simulates the drone capturing images across the farm
+    Ingest a single live frame into the active mission session.
 
-    Returns aggregated results for all images
+    The frame must carry real telemetry metadata so downstream maps and reports
+    can trace the capture to an actual flight position.
     """
-    if not MISSION_CONTROLLER_AVAILABLE or farm_mission is None:
-        raise HTTPException(status_code=400, detail="No active mission. Plan mission first.")
+    global farm_mission
+
+    if not MISSION_CONTROLLER_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Mission controller not available")
+
+    farm_mission = _get_active_mission_or_400()
+    live_capture = _parse_live_capture_metadata(metadata)
+    telemetry = live_capture.get("telemetry", {})
+
+    if live_capture.get("telemetry_fresh") is False:
+        raise HTTPException(
+            status_code=400,
+            detail="Live capture requires fresh telemetry. Wait for a healthy controller link before storing frames."
+        )
+
+    contents = await file.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail="Uploaded live capture frame is empty")
+
+    nparr = np.frombuffer(contents, np.uint8)
+    image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+    if image is None:
+        raise HTTPException(status_code=400, detail="Invalid live capture image format")
+
+    capture_timestamp = (
+        live_capture.get("timestamp")
+        or telemetry.get("timestamp")
+        or datetime.now().isoformat()
+    )
+    capture_basename = f"live-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
+    capture_filename = _safe_capture_filename(file.filename, capture_basename)
+    frame_path = _store_capture_artifact(
+        farm_mission.mission_data["mission_id"],
+        capture_filename,
+        contents
+    )
+
+    warnings = []
+    gps_status = telemetry.get("gps_status")
+    if gps_status in {"No Fix", "2D Fix"}:
+        warnings.append(
+            f"Live capture {capture_filename} was stored with GPS status '{gps_status}'. "
+            "Use spatial outputs cautiously until the aircraft has a stronger fix."
+        )
+
+    satellites = telemetry.get("satellites")
+    if satellites is not None:
+        try:
+            if int(satellites) < 6:
+                warnings.append(
+                    f"Live capture {capture_filename} was stored with only {int(satellites)} satellites visible."
+                )
+        except (TypeError, ValueError):
+            pass
+
+    farm_mission.configure_capture_source(
+        spatial_quality="live_telemetry",
+        coordinate_system="latlon",
+        warnings=warnings
+    )
+
+    capture_metadata = {
+        "filename": capture_filename,
+        "timestamp": capture_timestamp,
+        "position_source": "live_telemetry",
+        "capture_type": "live_camera",
+        "source_camera": live_capture.get("source_camera", "camera_stream"),
+        "frame_path": frame_path,
+        "frame_dimensions": {
+            "width": int(image.shape[1]),
+            "height": int(image.shape[0])
+        },
+        "connection_mode": live_capture.get("connection_mode"),
+        "processing_mode": live_capture.get("processing_mode"),
+        "telemetry_timestamp": telemetry.get("timestamp"),
+        "gps_status": gps_status,
+        "satellites": satellites,
+        "altitude_m": telemetry.get("altitude"),
+        "ground_speed_mps": telemetry.get("speed"),
+        "heading_deg": telemetry.get("heading"),
+        "battery_percentage": telemetry.get("battery"),
+        "flight_mode": telemetry.get("mode"),
+        "armed": telemetry.get("armed"),
+        "analysis_summary": live_capture.get("analysis_summary")
+    }
+
+    result = farm_mission.process_captured_image(
+        image,
+        live_capture["gps_location"],
+        capture_metadata=capture_metadata
+    )
+    _persist_active_mission()
+
+    return {
+        "success": True,
+        "session_id": farm_mission.mission_data["mission_id"],
+        "capture_filename": capture_filename,
+        "stored_frame": frame_path,
+        "trees_found": result["trees_found"],
+        "total_trees_so_far": farm_mission.mission_data["total_trees"],
+        "processed_images": farm_mission.mission_data["processed_images"],
+        "georeferenced_images": farm_mission.mission_data["georeferenced_images"],
+        "analysis_summary": live_capture.get("analysis_summary") if farm_mission.crop_type != "apple" else None,
+        "visible_canopy_candidates": result.get("visible_canopy_candidates"),
+        "total_canopy_candidates": result.get("total_canopy_candidates"),
+        "data_quality": {
+            "spatial_mode": farm_mission.mission_data["spatial_quality"],
+            "coordinate_system": farm_mission.mission_data["coordinate_system"],
+            "warnings": farm_mission.mission_data["warnings"]
+        }
+    }
+
+
+@app.post("/api/mission/batch-process")
+async def batch_process_mission_images(
+    files: List[UploadFile] = File(...),
+    metadata_file: Optional[UploadFile] = File(None)
+):
+    """Process uploaded captures using their supplied positions."""
+    if not MISSION_CONTROLLER_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Mission controller not available")
+
+    if metadata_file is None:
+        raise HTTPException(
+            status_code=400,
+            detail="GPS metadata is required to map uploaded farm captures."
+        )
+
+    farm_mission = _get_active_mission_or_400()
 
     try:
         all_results = []
+        parsed_metadata = _parse_mission_metadata(await metadata_file.read(), files)
+        metadata_captures = parsed_metadata["captures"]
+        farm_mission.configure_capture_source(
+            spatial_quality="real_metadata",
+            coordinate_system=parsed_metadata["coordinate_system"]
+        )
 
         for idx, file in enumerate(files):
             contents = await file.read()
@@ -1685,28 +2887,47 @@ async def batch_process_mission_images(
             image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
 
             if image is not None:
-                # Simulate GPS coordinates (in real system, these would come from drone)
-                gps_location = {
-                    "x": (idx % 10) * 10.0,
-                    "y": (idx // 10) * 10.0
-                }
+                capture = metadata_captures[idx]
+                gps_location = capture["gps_location"]
+                capture_timestamp = capture.get("timestamp")
 
-                result = farm_mission.process_captured_image(image, gps_location)
+                result = farm_mission.process_captured_image(
+                    image,
+                    gps_location,
+                    capture_metadata={
+                        "filename": file.filename,
+                        "timestamp": capture_timestamp,
+                        "position_source": "real_metadata"
+                    }
+                )
                 all_results.append({
                     "image_index": idx,
                     "filename": file.filename,
-                    "trees_found": result["trees_found"]
+                    "trees_found": result["trees_found"],
+                    "visible_canopy_candidates": result.get("visible_canopy_candidates"),
+                    "gps_location": gps_location,
+                    "position_source": "real_metadata"
                 })
+
+        _persist_active_mission()
 
         return {
             "success": True,
+            "session_id": farm_mission.mission_data["mission_id"],
             "images_processed": len(all_results),
             "total_trees_detected": farm_mission.mission_data["total_trees"],
             "healthy_trees": farm_mission.mission_data["healthy_trees"],
             "diseased_trees": farm_mission.mission_data["diseased_trees"],
+            "data_quality": {
+                "spatial_mode": farm_mission.mission_data["spatial_quality"],
+                "coordinate_system": farm_mission.mission_data["coordinate_system"],
+                "warnings": farm_mission.mission_data["warnings"]
+            },
             "results": all_results
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Batch processing failed: {str(e)}")
 
@@ -1725,14 +2946,19 @@ async def get_mission_report():
 
     Returns complete farm health analysis
     """
-    if not MISSION_CONTROLLER_AVAILABLE or farm_mission is None:
-        raise HTTPException(status_code=400, detail="No active mission data available")
+    global farm_mission
+
+    if not MISSION_CONTROLLER_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Mission controller not available")
+
+    farm_mission = _get_active_mission_or_400()
 
     try:
         report = farm_mission.generate_mission_report()
 
         return {
             "success": True,
+            "session_id": farm_mission.mission_data["mission_id"],
             "report": report
         }
 
@@ -1746,14 +2972,42 @@ async def export_mission_data(format: str = "json"):
     Export mission data in various formats
 
     Parameters:
-    - format: 'json' or 'csv'
+    - format: 'json', 'csv', or 'pdf'
 
     Returns downloadable file
     """
-    if not MISSION_CONTROLLER_AVAILABLE or farm_mission is None:
-        raise HTTPException(status_code=400, detail="No mission data to export")
+    global farm_mission
+
+    if not MISSION_CONTROLLER_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Mission controller not available")
+
+    farm_mission = _get_active_mission_or_400()
 
     try:
+        if format == "csv" and farm_mission.crop_type == "apple":
+            import csv
+            from io import StringIO
+
+            output = StringIO()
+            writer = csv.writer(output)
+            writer.writerow([
+                "Capture filename", "Timestamp", "X min normalized", "Y min normalized",
+                "X max normalized", "Y max normalized", "Appearance", "Yellow foliage %",
+                "Method", "Field validated"
+            ])
+            for capture in farm_mission.mission_data["image_log"]:
+                observation = capture.get("canopy_observations", {})
+                for candidate in observation.get("candidates", []):
+                    writer.writerow([
+                        capture.get("filename"), capture.get("timestamp"), *candidate["box"],
+                        candidate["appearance"], candidate["yellow_percent"], observation["method"], False
+                    ])
+            return StreamingResponse(
+                iter([output.getvalue()]),
+                media_type="text/csv",
+                headers={"Content-Disposition": f"attachment; filename=canopy_{farm_mission.mission_data['mission_id']}.csv"}
+            )
+
         if format == "json":
             report = farm_mission.generate_mission_report()
 
@@ -1775,7 +3029,9 @@ async def export_mission_data(format: str = "json"):
             # Header
             writer.writerow([
                 "Tree ID", "GPS X", "GPS Y", "Health Score",
-                "Status", "Diseases", "Canopy Area", "Confidence"
+                "Status", "Diseases", "Dominant Disease", "Disease Percentage",
+                "Pest Risk Score", "Suspected Pests", "Recommended Action",
+                "Canopy Area", "Confidence"
             ])
 
             # Data rows
@@ -1787,6 +3043,11 @@ async def export_mission_data(format: str = "json"):
                     tree["health_score"],
                     tree["status"],
                     "; ".join(tree["diseases"]),
+                    tree.get("dominant_disease", ""),
+                    tree.get("disease_percentage", 0),
+                    tree.get("pest_risk_score", 0),
+                    "; ".join(tree.get("suspected_pests", [])),
+                    tree.get("recommended_action", ""),
                     tree["canopy_area"],
                     tree["confidence"]
                 ])
@@ -1801,8 +3062,18 @@ async def export_mission_data(format: str = "json"):
                 }
             )
 
+        elif format == "pdf":
+            pdf_bytes = farm_mission.generate_pdf_report()
+            return StreamingResponse(
+                BytesIO(pdf_bytes),
+                media_type="application/pdf",
+                headers={
+                    "Content-Disposition": f"attachment; filename=mission_{farm_mission.mission_data['mission_id']}.pdf"
+                }
+            )
+
         else:
-            raise HTTPException(status_code=400, detail="Invalid format. Use 'json' or 'csv'")
+            raise HTTPException(status_code=400, detail="Invalid format. Use 'json', 'csv', or 'pdf'")
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Export failed: {str(e)}")
@@ -1810,15 +3081,19 @@ async def export_mission_data(format: str = "json"):
 
 @app.delete("/api/mission/reset")
 async def reset_mission():
-    """Reset/clear current mission data"""
+    """Clear the active mission pointer but keep session history on disk."""
     global farm_mission
     farm_mission = None
+    mission_store.clear_active_session()
 
     return {
         "success": True,
-        "message": "Mission data cleared"
+        "message": "Active mission cleared"
     }
 
+
+from operations_api import router as operations_router
+app.include_router(operations_router)
 
 # ===== RUN SERVER =====
 

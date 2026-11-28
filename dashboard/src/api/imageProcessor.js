@@ -24,7 +24,7 @@ export const imageAPI = {
   },
 
   // استارت دوربین روی backend
-  startCamera: async (source = 0) => {
+  startCamera: async (source = '0') => {
     const res = await axios.post(
       `${API_CONFIG.IMAGE_API}/api/camera/start`,
       null,
@@ -37,6 +37,19 @@ export const imageAPI = {
   stopCamera: async () => {
     const res = await axios.post(`${API_CONFIG.IMAGE_API}/api/camera/stop`);
     return res.data;
+  },
+
+  getCameraStatus: async () => {
+    const res = await axios.get(`${API_CONFIG.IMAGE_API}/api/camera/status`);
+    return res.data;
+  },
+
+  captureFrame: async (annotated = false) => {
+    const res = await axios.get(`${API_CONFIG.IMAGE_API}/api/camera/frame`, {
+      params: { annotated },
+      responseType: 'blob',
+    });
+    return res;
   },
 
   // گرفتن آمار YOLO (healthy / defective / total)

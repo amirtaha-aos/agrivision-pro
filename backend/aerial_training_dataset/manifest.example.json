@@ -1,0 +1,24 @@
+{
+  "samples": [
+    {
+      "image": "images/healthy_001.jpg",
+      "label": "healthy_canopy"
+    },
+    {
+      "image": "images/apple_scab_001.jpg",
+      "label": "chlorosis_or_scab"
+    },
+    {
+      "image": "images/black_rot_001.jpg",
+      "label": "black_rot_or_necrosis"
+    },
+    {
+      "image": "images/cedar_rust_001.jpg",
+      "label": "cedar_rust_or_red_stress"
+    },
+    {
+      "image": "images/powdery_mildew_001.jpg",
+      "label": "powdery_or_low_vigor"
+    }
+  ]
+}

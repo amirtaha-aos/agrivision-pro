@@ -1,3 +1,128 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+@keyframes welcome-exit {
+  to {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .welcome-exit {
+    animation-name: welcome-exit;
+    animation-timing-function: ease-in;
+    animation-fill-mode: forwards;
+  }
+}
+
+@layer components {
+  .agrivision-glass-theme {
+    background:
+      radial-gradient(circle at 14% 10%, rgba(52, 211, 153, 0.3), transparent 28rem),
+      radial-gradient(circle at 86% 18%, rgba(6, 78, 59, 0.2), transparent 30rem),
+      linear-gradient(135deg, rgba(220, 252, 231, 0.96), rgba(167, 243, 208, 0.76));
+  }
+
+  .agrivision-glass-theme.theme-light {
+    color: #052e16;
+  }
+
+  .agrivision-glass-theme.theme-light .bg-white,
+  .agrivision-glass-theme.theme-light [class~="bg-white/55"],
+  .agrivision-glass-theme.theme-light [class~="bg-white/70"],
+  .agrivision-glass-theme.theme-light [class~="bg-white/75"],
+  .agrivision-glass-theme.theme-light [class~="bg-white/80"],
+  .agrivision-glass-theme.theme-light [class~="bg-white/85"],
+  .agrivision-glass-theme.theme-light .bg-gray-50,
+  .agrivision-glass-theme.theme-light .bg-stone-50,
+  .agrivision-glass-theme.theme-light .bg-slate-50 {
+    background-color: rgba(220, 252, 231, 0.68) !important;
+    border-color: rgba(6, 78, 59, 0.2) !important;
+    backdrop-filter: blur(22px) saturate(1.22);
+    -webkit-backdrop-filter: blur(22px) saturate(1.22);
+  }
+
+  .agrivision-glass-theme.theme-light input.bg-white,
+  .agrivision-glass-theme.theme-light select.bg-white,
+  .agrivision-glass-theme.theme-light textarea.bg-white {
+    background-color: rgba(236, 253, 245, 0.84) !important;
+  }
+
+  .agrivision-glass-theme .bg-gray-800 {
+    background-color: rgba(17, 24, 39, 0.72) !important;
+    border-color: rgba(148, 163, 184, 0.22);
+    backdrop-filter: blur(22px) saturate(1.18);
+    -webkit-backdrop-filter: blur(22px) saturate(1.18);
+  }
+
+  .agrivision-glass-theme.theme-light .bg-gray-100 {
+    background-color: rgba(187, 247, 208, 0.52) !important;
+  }
+
+  .agrivision-glass-theme .bg-gray-700 {
+    background-color: rgba(55, 65, 81, 0.58) !important;
+  }
+
+  .agrivision-glass-theme .shadow-lg,
+  .agrivision-glass-theme .shadow-xl,
+  .agrivision-glass-theme .shadow-2xl {
+    box-shadow: 0 22px 70px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.32);
+  }
+
+  .glass-map-shell {
+    border-radius: 32px;
+    background:
+      linear-gradient(145deg, rgba(255, 255, 255, 0.72), rgba(255, 255, 255, 0.28)),
+      linear-gradient(145deg, rgba(14, 165, 233, 0.16), rgba(16, 185, 129, 0.14));
+    border: 1px solid rgba(255, 255, 255, 0.64);
+    box-shadow: 0 30px 90px rgba(15, 23, 42, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.68);
+    backdrop-filter: blur(24px) saturate(1.25);
+    -webkit-backdrop-filter: blur(24px) saturate(1.25);
+  }
+
+  .glass-map-surface {
+    border-radius: 28px;
+    overflow: hidden;
+    transform: perspective(1300px) rotateX(1.7deg);
+    transform-origin: center center;
+  }
+
+  .glass-map-surface::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+      linear-gradient(135deg, rgba(255, 255, 255, 0.36), transparent 32%),
+      radial-gradient(circle at 50% 36%, transparent 42%, rgba(15, 23, 42, 0.2) 100%);
+    mix-blend-mode: soft-light;
+  }
+
+  .glass-floating-panel {
+    background: rgba(255, 255, 255, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.68);
+    box-shadow: 0 16px 42px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+    backdrop-filter: blur(20px) saturate(1.25);
+    -webkit-backdrop-filter: blur(20px) saturate(1.25);
+  }
+
+  .cesium-globe-container {
+    background: #050816;
+  }
+
+  .cesium-globe-container .cesium-widget,
+  .cesium-globe-container .cesium-widget canvas {
+    width: 100%;
+    height: 100%;
+    outline: none;
+  }
+
+  .cesium-globe-container .cesium-viewer-bottom,
+  .cesium-globe-container .cesium-viewer-toolbar,
+  .cesium-globe-container .cesium-viewer-animationContainer,
+  .cesium-globe-container .cesium-viewer-timelineContainer {
+    display: none !important;
+  }
+}

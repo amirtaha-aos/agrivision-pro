@@ -257,6 +257,50 @@ class AppleHealthAnalyzer:
         self.disease_db = DISEASE_DATABASE
         self.color_profiles = APPLE_COLOR_PROFILES
 
+    def _surface_mask(self, apple_image: np.ndarray) -> np.ndarray:
+        """Return a conservative mask for the apple surface inside a YOLO crop.
+
+        COCO apple boxes often include leaves, stems, sky, and shadows. Disease
+        detection should focus on the fruit body, so this mask starts with a
+        central ellipse and keeps saturated fruit-colored pixels inside it.
+        """
+        h, w = apple_image.shape[:2]
+        if h == 0 or w == 0:
+            return np.zeros((h, w), dtype=np.uint8)
+
+        ellipse = np.zeros((h, w), dtype=np.uint8)
+        cv2.ellipse(
+            ellipse,
+            (w // 2, h // 2),
+            (max(2, int(w * 0.46)), max(2, int(h * 0.46))),
+            0,
+            0,
+            360,
+            255,
+            -1,
+        )
+
+        hsv = cv2.cvtColor(apple_image, cv2.COLOR_BGR2HSV)
+        red_mask = cv2.bitwise_or(
+            cv2.inRange(hsv, np.array([0, 35, 45]), np.array([12, 255, 255])),
+            cv2.inRange(hsv, np.array([165, 35, 45]), np.array([180, 255, 255])),
+        )
+        yellow_mask = cv2.inRange(hsv, np.array([13, 30, 55]), np.array([38, 255, 255]))
+        green_mask = cv2.inRange(hsv, np.array([35, 25, 45]), np.array([90, 255, 255]))
+        fruit_color_mask = cv2.bitwise_or(cv2.bitwise_or(red_mask, yellow_mask), green_mask)
+
+        surface = cv2.bitwise_and(fruit_color_mask, ellipse)
+        surface = cv2.morphologyEx(surface, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        surface = cv2.morphologyEx(surface, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+
+        # If a green apple is partially shadowed, color segmentation can be too
+        # sparse. Fall back to the ellipse rather than classifying the crop as
+        # unknown or letting background dominate.
+        if np.sum(surface > 0) < h * w * 0.22:
+            surface = ellipse
+
+        return surface
+
     def detect_apple_color(self, apple_image: np.ndarray) -> Dict:
         """
         Detect the primary color of an apple
@@ -266,8 +310,9 @@ class AppleHealthAnalyzer:
         if apple_image.size == 0:
             return {"color": AppleColor.UNKNOWN, "percentages": {}}
 
-        # Convert to HSV
         hsv = cv2.cvtColor(apple_image, cv2.COLOR_BGR2HSV)
+        surface_mask = self._surface_mask(apple_image)
+        valid_pixels = max(int(np.sum(surface_mask > 0)), 1)
 
         # Create masks for each color
         # Red (wraps around in HSV, so two ranges)
@@ -281,11 +326,9 @@ class AppleHealthAnalyzer:
         # Yellow
         yellow_mask = cv2.inRange(hsv, np.array([15, 100, 100]), np.array([35, 255, 255]))
 
-        # Calculate percentages
-        total_pixels = apple_image.shape[0] * apple_image.shape[1]
-        red_pct = np.sum(red_mask > 0) / total_pixels * 100
-        green_pct = np.sum(green_mask > 0) / total_pixels * 100
-        yellow_pct = np.sum(yellow_mask > 0) / total_pixels * 100
+        red_pct = np.sum((red_mask > 0) & (surface_mask > 0)) / valid_pixels * 100
+        green_pct = np.sum((green_mask > 0) & (surface_mask > 0)) / valid_pixels * 100
+        yellow_pct = np.sum((yellow_mask > 0) & (surface_mask > 0)) / valid_pixels * 100
 
         percentages = {
             "red": round(red_pct, 1),
@@ -312,8 +355,8 @@ class AppleHealthAnalyzer:
         else:
             color = AppleColor.UNKNOWN
 
-        # Get average color for display
-        avg_bgr = np.mean(apple_image.reshape(-1, 3), axis=0)
+        pixels = apple_image[surface_mask > 0]
+        avg_bgr = np.mean(pixels, axis=0) if pixels.size else np.mean(apple_image.reshape(-1, 3), axis=0)
 
         return {
             "color": color,
@@ -332,58 +375,127 @@ class AppleHealthAnalyzer:
         if apple_image.size == 0:
             return []
 
-        detected = []
         hsv = cv2.cvtColor(apple_image, cv2.COLOR_BGR2HSV)
-        total_pixels = apple_image.shape[0] * apple_image.shape[1]
+        surface_mask = self._surface_mask(apple_image)
+        h, w = apple_image.shape[:2]
+        central_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.ellipse(
+            central_mask,
+            (w // 2, h // 2),
+            (max(2, int(w * 0.47)), max(2, int(h * 0.47))),
+            0,
+            0,
+            360,
+            255,
+            -1,
+        )
+        total_pixels = max(int(np.sum(central_mask > 0)), 1)
 
-        # Check for each disease in database
-        for disease_type, signature in self.disease_db.items():
-            if disease_type == DiseaseType.HEALTHY:
+        h_channel, s_channel, v_channel = cv2.split(hsv)
+        dark_mask = ((v_channel < 105) & (s_channel > 25)).astype(np.uint8) * 255
+        brown_mask = cv2.inRange(hsv, np.array([5, 35, 25]), np.array([34, 210, 175]))
+        black_mask = ((v_channel < 70) & (s_channel < 170)).astype(np.uint8) * 255
+        lesion_mask = cv2.bitwise_or(cv2.bitwise_or(dark_mask, brown_mask), black_mask)
+        lesion_mask = cv2.bitwise_and(lesion_mask, central_mask)
+
+        kernel = np.ones((5, 5), np.uint8)
+        lesion_mask = cv2.morphologyEx(lesion_mask, cv2.MORPH_OPEN, kernel)
+        lesion_mask = cv2.morphologyEx(lesion_mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+
+        contours, _ = cv2.findContours(lesion_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        min_area = max(30.0, total_pixels * 0.0015)
+        max_area = total_pixels * 0.42
+        spots = []
+
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if area < min_area or area > max_area:
                 continue
 
-            # Create mask for disease color signature
-            lower = np.array([signature.hue_range[0], signature.sat_range[0], signature.val_range[0]])
-            upper = np.array([signature.hue_range[1], signature.sat_range[1], signature.val_range[1]])
+            x, y, bw, bh = cv2.boundingRect(contour)
+            if (x <= 1 or y <= 1 or x + bw >= w - 1 or y + bh >= h - 1) and area > total_pixels * 0.08:
+                # Large edge regions are usually leaves/background captured in
+                # the YOLO crop, not fruit lesions.
+                continue
 
-            mask = cv2.inRange(hsv, lower, upper)
+            perimeter = cv2.arcLength(contour, True)
+            circularity = 0.0 if perimeter == 0 else min(1.0, 4 * np.pi * area / (perimeter ** 2))
+            region_mask = np.zeros_like(lesion_mask)
+            cv2.drawContours(region_mask, [contour], -1, 255, -1)
+            pixels = hsv[region_mask > 0]
+            if pixels.size == 0:
+                continue
 
-            # Apply morphological operations to clean up
-            kernel = np.ones((3, 3), np.uint8)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+            avg_h, avg_s, avg_v = np.mean(pixels, axis=0)
+            area_pct = area / total_pixels * 100
+            spots.append({
+                "area": area,
+                "area_pct": area_pct,
+                "bbox": [int(x), int(y), int(x + bw), int(y + bh)],
+                "circularity": float(circularity),
+                "avg_h": float(avg_h),
+                "avg_s": float(avg_s),
+                "avg_v": float(avg_v),
+            })
 
-            # Find contours (spots)
-            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not spots:
+            return []
 
-            # Calculate affected area
-            affected_pixels = np.sum(mask > 0)
-            affected_percentage = affected_pixels / total_pixels * 100
+        total_affected = sum(s["area"] for s in spots) / total_pixels * 100
+        dark_spots = [s for s in spots if s["avg_v"] < 95]
+        circular_spots = [s for s in spots if s["circularity"] >= 0.34]
+        large_spots = [s for s in spots if s["area_pct"] >= 2.0]
 
-            # Check if within expected range for this disease
-            if (affected_percentage >= signature.min_spot_size and
-                affected_percentage <= signature.max_spot_size):
+        detected = []
 
-                # Calculate confidence based on how well it matches
-                spot_count = len([c for c in contours if cv2.contourArea(c) > 10])
+        def add_detection(disease_type: DiseaseType, spot_group: List[Dict], affected_area: float, base_conf: float):
+            if not spot_group or affected_area < self.disease_db[disease_type].min_spot_size:
+                return
+            signature = self.disease_db[disease_type]
+            confidence = min(0.94, base_conf + min(0.28, affected_area / max(signature.max_spot_size, 1) * 0.24))
+            detected.append({
+                "disease": disease_type.value,
+                "name": signature.name,
+                "description": signature.description,
+                "confidence": round(float(confidence), 2),
+                "affected_area_pct": round(float(affected_area), 2),
+                "spot_count": len(spot_group),
+                "severity": signature.severity_weight,
+                "treatment": signature.treatment
+            })
 
-                if spot_count > 0:
-                    confidence = min(0.95, 0.4 + (affected_percentage / signature.max_spot_size) * 0.5)
+        # Scab: many corky/dark small-to-medium lesions.
+        scab_spots = [s for s in spots if 0.15 <= s["area_pct"] <= 12.0 and s["avg_v"] < 145]
+        if len(scab_spots) >= 2 or total_affected >= 1.4:
+            add_detection(DiseaseType.APPLE_SCAB, scab_spots, sum(s["area_pct"] for s in scab_spots), 0.48)
 
-                    detected.append({
-                        "disease": disease_type.value,
-                        "name": signature.name,
-                        "description": signature.description,
-                        "confidence": round(confidence, 2),
-                        "affected_area_pct": round(affected_percentage, 2),
-                        "spot_count": spot_count,
-                        "severity": signature.severity_weight,
-                        "treatment": signature.treatment
-                    })
+        # Bitter/black rot: larger circular sunken dark lesions.
+        rot_spots = [s for s in circular_spots if s["area_pct"] >= 1.0 and s["avg_v"] < 135]
+        if len(rot_spots) == 1 and not (rot_spots[0]["area_pct"] >= 8.0 and rot_spots[0]["avg_v"] < 90):
+            # A single smooth shaded patch on a green apple is often just
+            # natural curvature/shadow, not bitter rot.
+            rot_spots = []
+        if rot_spots:
+            avg_h = float(np.mean([s["avg_h"] for s in rot_spots]))
+            disease_type = DiseaseType.BLACK_ROT if avg_h < 12 or any(s["avg_v"] < 65 for s in rot_spots) else DiseaseType.BITTER_ROT
+            add_detection(disease_type, rot_spots, sum(s["area_pct"] for s in rot_spots), 0.54)
 
-        # Sort by confidence
-        detected.sort(key=lambda x: x["confidence"], reverse=True)
+        # Insect damage: small dark pits/holes, but only when visible spots are numerous.
+        pit_spots = [s for s in dark_spots if s["area_pct"] < 2.5]
+        if len(pit_spots) >= 3:
+            add_detection(DiseaseType.INSECT_DAMAGE, pit_spots, sum(s["area_pct"] for s in pit_spots), 0.44)
 
-        return detected[:3]  # Return top 3 most likely diseases
+        # Cedar rust is mostly a leaf disease; avoid calling ordinary red/yellow
+        # apple blush rust unless there are several small bright orange lesions.
+        rust_spots = [
+            s for s in spots
+            if 14 <= s["avg_h"] <= 30 and s["avg_s"] > 135 and s["avg_v"] > 135 and s["area_pct"] < 4.0
+        ]
+        if len(rust_spots) >= 4:
+            add_detection(DiseaseType.CEDAR_RUST, rust_spots, sum(s["area_pct"] for s in rust_spots), 0.42)
+
+        detected.sort(key=lambda x: (x["confidence"], x["affected_area_pct"]), reverse=True)
+        return detected[:3]
 
     def analyze_texture(self, apple_image: np.ndarray) -> Dict:
         """Analyze surface texture for abnormalities"""
@@ -448,6 +560,18 @@ class AppleHealthAnalyzer:
         # 2. Detect diseases
         diseases = self.detect_diseases(apple_image)
 
+        color_name = color_info.get("color_name")
+        green_pct = color_info.get("percentages", {}).get("green", 0)
+        likely_green_apple = color_name == AppleColor.GREEN.value or green_pct >= 34
+        if likely_green_apple:
+            # Green apple crops often include leaves and shaded curvature. Keep
+            # only strong disease evidence so healthy Granny-Smith-like fruit is
+            # not marked sick due to background shadows.
+            diseases = [
+                d for d in diseases
+                if d.get("confidence", 0) >= 0.72 or d.get("affected_area_pct", 0) >= 9.0
+            ]
+
         # 3. Analyze texture
         texture = self.analyze_texture(apple_image)
 
@@ -459,7 +583,8 @@ class AppleHealthAnalyzer:
 
         # Deduct for diseases
         for disease in diseases:
-            deduction = disease["confidence"] * disease["severity"] * 30
+            area_factor = min(1.4, 1.0 + disease.get("affected_area_pct", 0) / 12.0)
+            deduction = disease["confidence"] * disease["severity"] * 38 * area_factor
             base_score -= deduction
 
         # Deduct for poor texture
@@ -468,7 +593,26 @@ class AppleHealthAnalyzer:
         elif texture["texture_quality"] == "fair":
             base_score -= 5
 
+        serious_disease = any(
+            (
+                d.get("disease") in {
+                    DiseaseType.APPLE_SCAB.value,
+                    DiseaseType.BLACK_ROT.value,
+                    DiseaseType.BITTER_ROT.value,
+                    DiseaseType.INSECT_DAMAGE.value,
+                } and
+                (
+                    d.get("confidence", 0) >= 0.58 or
+                    d.get("affected_area_pct", 0) >= 0.5
+                )
+            )
+            for d in diseases
+        )
+
         health_score = max(0, min(100, base_score))
+        if serious_disease:
+            affected_area = sum(d.get("affected_area_pct", 0) for d in diseases)
+            health_score = min(health_score, 68 if affected_area >= 5 else 74)
 
         # Determine health status
         if health_score >= 90:
@@ -482,8 +626,7 @@ class AppleHealthAnalyzer:
         else:
             status = "critical"
 
-        # Determine if healthy (convert to native Python bool for JSON serialization)
-        is_healthy = bool(health_score >= 70 and len(diseases) == 0)
+        is_healthy = bool(health_score >= 78 and not serious_disease)
 
         return {
             "apple_id": apple_id,

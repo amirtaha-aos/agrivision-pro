@@ -13,6 +13,9 @@ ENV/
 # Test images
 test_*.jpg
 test_*.png
+# Real-video demos are reproducible with backend/fetch_real_videos.py.
+backend/test_assets/real_videos/originals/
+backend/test_assets/real_videos/*.mp4
 build/
 develop-eggs/
 dist/
@@ -68,6 +71,13 @@ dist/
 build/
 *.map
 
+# Runtime mission data and analysis outputs
+/backend/data/
+/backend/test_artifacts/
+/simulation/
+
 # Dependencies
-package-lock.json
 yarn.lock
+
+# Local Cloudflare publish tools
+tools/.cloudflare/
