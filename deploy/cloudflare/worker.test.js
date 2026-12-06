@@ -76,6 +76,7 @@ test('logout revokes the stored session and requires same-origin POST', async ()
 test('valid Auth0 callback creates a session and rejects replay', async () => {
   const env = environment();
   const beginning = await worker.fetch(new Request(origin + '/auth/login'), env);
+  assert.equal(new URL(beginning.headers.get('Location')).searchParams.get('connection'), 'AgriVision-Users');
   const transactionCookie = beginning.headers.get('Set-Cookie').split(';')[0];
   const encrypted = transactionCookie.slice(transactionCookie.indexOf('=') + 1);
   const { payload: transaction } = await jwtDecrypt(encrypted, key);

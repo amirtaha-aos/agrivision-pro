@@ -80,7 +80,8 @@ async function begin(request, env, config) {
   target.search = new URLSearchParams({ client_id: env.AUTH0_CLIENT_ID, response_type: 'code',
     redirect_uri: config.origin + '/auth/callback', scope: 'openid profile email',
     code_challenge: challenge, code_challenge_method: 'S256', state, nonce }).toString();
-  if (url.searchParams.get('connection') === 'google-oauth2') target.searchParams.set('connection', 'google-oauth2');
+  const connection = url.searchParams.get('connection') === 'google-oauth2' ? 'google-oauth2' : 'AgriVision-Users';
+  target.searchParams.set('connection', connection);
   return redirect(target.href, [cookie(TRANSACTION, encrypted, 600)]);
 }
 async function callback(request, env, config) {
