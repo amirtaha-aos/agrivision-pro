@@ -81,3 +81,9 @@ yarn.lock
 
 # Local Cloudflare publish tools
 tools/.cloudflare/
+
+# Cloudflare authentication runtime settings
+.dev.vars
+.wrangler/
+deploy/cloudflare/pages/
+deploy/cloudflare/wrangler.production.json

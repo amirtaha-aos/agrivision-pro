@@ -5,6 +5,7 @@ import FarmScanner from './FarmScanner';
 import FarmAddressMap from './FarmAddressMap';
 import LiveCropView from './LiveCropView';
 import StartupWelcome from './StartupWelcome';
+import CloudSession from './CloudSession';
 import { Plane, Leaf, Map, Settings as SettingsIcon, Moon, Sun, Globe, MapPinned, ScanLine } from 'lucide-react';
 import { getTranslation } from './translations';
 
@@ -69,6 +70,7 @@ function App() {
 
   return (
     <div className={`agrivision-glass-theme ${darkMode ? 'theme-dark' : 'theme-light'} min-h-screen ${bgClass} ${textClass} transition-colors duration-200`}>
+      <CloudSession />
       {/* Top Navigation Bar */}
       <nav className={`${navBgClass} shadow-md border-b-2 sticky top-0 z-50 transition-colors duration-200 backdrop-blur-xl`}>
         <div className="max-w-7xl mx-auto px-2 sm:px-4 lg:px-8">
