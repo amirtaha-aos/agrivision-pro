@@ -1,0 +1,14 @@
+name = "agrivision-pro"
+pages_build_output_dir = "../pages"
+compatibility_date = "2026-11-21"
+[env.production.vars]
+AUTH0_ISSUER = "https://REPLACE_WITH_TENANT_DOMAIN/"
+AUTH0_CLIENT_ID = "REPLACE_WITH_CLIENT_ID"
+PUBLIC_ORIGIN = "https://agrivision-pro.pages.dev"
+[[env.production.kv_namespaces]]
+binding = "AUTH_SESSIONS"
+id = "REPLACE_WITH_AUTH_SESSIONS_NAMESPACE_ID"
+[[env.production.durable_objects.bindings]]
+name = "FIELD_STATION"
+class_name = "FieldStation"
+script_name = "agrivision-pro-station"

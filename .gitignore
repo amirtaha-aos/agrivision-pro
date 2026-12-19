@@ -87,6 +87,7 @@ tools/.cloudflare/
 .wrangler/
 deploy/cloudflare/pages/
 deploy/cloudflare/wrangler.production.json
+deploy/cloudflare/production/wrangler.toml
 
 # Local model environment symlink and regenerated sample sidecars
 /backend/venv311

@@ -15,6 +15,8 @@ AgriVision Pro brings agricultural drone survey planning, MAVLink telemetry, and
 
 ## Dashboard
 
+[Open AgriVision Pro](https://agrivision-pro.pages.dev/) with Google, a password or a registered passkey. The hosted dashboard uses the [field station](deploy/cloudflare/README.md) for live video, telemetry and analysis. On the provisioned Mac, start the services and the outbound connection with `python3.11 start.py --cloud`. Aircraft commands and hardware configuration stay local.
+
 - **Live Globe** shows satellite imagery, mission boundaries and drone telemetry. View 12 hours of wind, gusts and precipitation, with forecast playback and details for a searched location, a map point, the device location or the mission area. The weather request uses a regional grid and the dashboard interpolates the selected-point forecast locally. [Open-Meteo forecast documentation](https://open-meteo.com/en/docs)
 - **Farm Scanner** builds survey routes from field boundaries, estimates battery-constrained sorties and exports QGroundControl plans and coordinate CSV files. An operator can regenerate the remaining route after a battery change.
 - **Live Inspection** reads RGB sample footage, uploaded video frames or the connected camera. It provides apple fruit tracking, soybean canopy and seedling inspection, and frame-quality feedback.
@@ -75,7 +77,7 @@ To run the test suites and compile the client and authentication gateway locally
 ```bash
 (cd backend && MPLBACKEND=Agg venv311/bin/python -m unittest discover -s tests)
 CI=true npm test --prefix dashboard -- --watchAll=false --runInBand
-npm run build --prefix dashboard
+REACT_APP_SAME_ORIGIN=1 GENERATE_SOURCEMAP=false npm run build --prefix dashboard
 npm ci --prefix deploy/cloudflare
 npm test --prefix deploy/cloudflare
 npm run build --prefix deploy/cloudflare

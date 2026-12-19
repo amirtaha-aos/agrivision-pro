@@ -1,6 +1,20 @@
 # AgriVision Auth0 gateway
 
-The Pages Worker authenticates the dashboard, both APIs and WebSocket upgrades. Auth0 Universal Login offers the database connection, Google and passkeys configured for this application. The Worker uses authorization code flow with S256 PKCE, signed identity tokens and an encrypted, HttpOnly cookie referencing a one-hour KV session. Sign-out revokes that session. The upstream can be a private service binding or an operator-run HTTPS bridge.
+The [hosted dashboard](https://agrivision-pro.pages.dev/) serves the same React application as the field station. The Pages Worker authenticates HTML, static assets, API requests and WebSocket upgrades. Auth0 Universal Login offers username/password, Google and registered passkeys. The Worker uses authorization code flow with S256 PKCE, signed identity tokens and an encrypted, HttpOnly cookie referencing a KV session lasting at most one hour. Sign-out deletes that session.
+
+## Run a provisioned field station
+
+The Mac runs the FastAPI services and the computer vision models. It opens an outbound encrypted WebSocket to the Pages gateway. A private Durable Object connects requests to the station. The browser never receives the station key. The relay and connector each check the routes in `station/routes.js`. Aircraft commands, changing camera sources, changing device connections and uploading a mission to a controller require a local operator.
+
+From the repository root, install the [local app](../../README.md#run-locally) and run `npm ci --prefix deploy/cloudflare` once. Store the operator's 64-character origin key in `~/Library/Application Support/AgriVision Pro/pages-origin.key`, readable only by the operator. Run one connector at a time.
+
+```bash
+python3.11 start.py --cloud
+```
+
+If both APIs are already running on ports 8000 and 8001, run just `npm run station --prefix deploy/cloudflare`. Use `npm run station:check --prefix deploy/cloudflare` from a second terminal to verify both APIs through the private relay. This checks service availability without opening a camera or sending commands. A ready telemetry API may have no connected aircraft.
+
+Keep the station awake and online. It reconnects after network outages. Closing the launcher stops its connector. While the station is offline the hosted dashboard and sign-in stay online, and live requests report the outage. All signed-in users share the same workspace, reports, and available streams. Review access before collecting customer data.
 
 ## Account configuration
 
@@ -20,15 +34,24 @@ The gateway requires these bindings and settings in the Pages production environ
 | `AUTH0_CLIENT_SECRET` | Store as a Cloudflare secret |
 | `SESSION_SECRET` | Store a random 32-byte base64url value as a Cloudflare secret |
 | `AUTH_SESSIONS` | Dedicated Cloudflare KV namespace |
-| `AGRIVISION_ORIGIN` | Preferred private origin Worker service binding |
+| `FIELD_STATION` | Durable Object binding to the private `FieldStation` class in `agrivision-pro-station` |
+| `AGRIVISION_ORIGIN` | Optional alternative private origin Worker service binding |
 | `ORIGIN_URL` | For a temporary bridge only, the exact HTTPS Quick Tunnel origin without a trailing slash |
-| `ORIGIN_SECRET` | For a bridge only, the same random 48-byte base64url secret in both the Pages secrets and the local Caddy environment |
+| `ORIGIN_SECRET` | Random 48-byte unpadded base64url secret shared by Pages and the station key file |
 
-Keep the origin private and route it to the local gateway on port 8088. The origin gateway must serve the actual React build and proxy the image and MAVLink APIs, including their WebSockets. Production API credentials belong in Cloudflare secrets. Keep runtime configuration and credentials outside Git.
+## Publish from the repository root
 
-Build the existing dashboard with `REACT_APP_SAME_ORIGIN=1`. Bundle `worker.js` with Wrangler or esbuild into the Pages build's `_worker.js`, and include `_routes.json` with `{"version":1,"include":["/*"],"exclude":[]}`. All requests must traverse the Worker. Set the Pages KV and private service bindings before publication.
+Copy `production/wrangler.example.toml` to `production/wrangler.toml` in this directory and fill in the issuer, client ID and KV namespace ID. Keep the three secrets in Pages secrets, outside this file and Git. Set up the Production environment only and configure Pages to fail closed. Deploy the relay first when provisioning or updating station code.
 
-Run `npm ci` and `npm test` in this directory. `npm run check` verifies Worker bundling without publishing. `npm run deploy` publishes the assembled `pages/` directory after account settings and the private origin have been configured. The gateway returns 503 when authentication or origin configuration is missing.
+```bash
+npm ci --prefix deploy/cloudflare
+npm test --prefix deploy/cloudflare
+REACT_APP_SAME_ORIGIN=1 GENERATE_SOURCEMAP=false npm run build --prefix dashboard
+npm run deploy:station --prefix deploy/cloudflare
+npm run deploy --prefix deploy/cloudflare
+```
+
+Verify a signed-out request to `/auth/me` gets 401, then sign in and open Live Inspection. The station status check only reports readiness and requires the operator credential. Passkey verification needs an enrolled authenticator. Use dedicated Google OAuth credentials before commercial use.
 
 ## Temporary operator bridge
 
@@ -44,4 +67,4 @@ Verify that an unauthenticated request to port 8088 returns 403. Only point the 
 
 ## Created account resources
 
-The existing Auth0 tenant is `dev-q6fwya1visjvn2ik` in the US region. The AgriVision Regular Web Application client ID is `nz6FqryxIY6OqnZeK0Ti7UscCYeJBmtp`. The dedicated database connection is `AgriVision-Users` (`con_awwciPNv68oZ4juA`). Passkey and password methods are active on that connection. The production callback, logout and application login URLs above were saved. App secrets and test-user passwords still require account-side configuration before publication can be verified.
+The dedicated Auth0 database connection is `AgriVision-Users`. Passwords and passkeys are enabled. The test accounts use reserved email addresses with no email recovery. Never commit account credentials, station keys, session cookies or provider tokens.

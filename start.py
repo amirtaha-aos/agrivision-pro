@@ -19,11 +19,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port-offset', type=int, default=0, help='Add this offset to all three local ports')
     parser.add_argument('--no-browser', action='store_true', help='Run without opening a browser window')
+    parser.add_argument('--cloud', action='store_true',
+                        help='Also connect these APIs to the authenticated AgriVision Pages dashboard')
     parser.add_argument('--install-models', action='store_true',
                         help='Verify and install the public AgriVision model bundle before startup')
     args = parser.parse_args()
     if not 0 <= args.port_offset <= 65535 - 8001:
         parser.error('port offset is outside the available TCP port range')
+    cloud_dir = ROOT / 'deploy/cloudflare'
+    if args.cloud:
+        if args.port_offset:
+            parser.error('--cloud uses the station on ports 8000 and 8001 only')
+        if not (cloud_dir / 'node_modules/ws').is_dir() or not shutil.which('node'):
+            parser.error('Install Node and run npm ci --prefix deploy/cloudflare before using --cloud')
+        if not (Path.home() / 'Library/Application Support/AgriVision Pro/pages-origin.key').is_file():
+            parser.error('Missing field station key. See deploy/cloudflare/README.md')
     web_port = 3000 + args.port_offset
     api_port = 8000 + args.port_offset
     image_port = 8001 + args.port_offset
@@ -87,7 +97,15 @@ def main():
             if time.monotonic() > deadline:
                 raise RuntimeError('Startup timed out for ' + ', '.join(pending))
             time.sleep(.5)
-        print(f'AgriVision is ready: {url}\nBackend: http://127.0.0.1:{api_port}\nImage processing: http://127.0.0.1:{image_port}\nPress Ctrl+C to stop all three services.', flush=True)
+        if args.cloud:
+            handle = (logs / 'agri-station.log').open('a')
+            handles.append(handle)
+            connector = subprocess.Popen(['node', 'station/connect.mjs'], cwd=cloud_dir, env=env,
+                                         stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
+                                         start_new_session=True)
+            processes.append(('agri-station', connector))
+            print('Connecting to https://agrivision-pro.pages.dev/ (see logs/agri-station.log)', flush=True)
+        print(f'AgriVision is ready: {url}\nBackend: http://127.0.0.1:{api_port}\nImage processing: http://127.0.0.1:{image_port}\nPress Ctrl+C to stop all services.', flush=True)
         if sys.platform == 'darwin' and not args.no_browser:
             subprocess.run(['/usr/bin/open', url], check=False)
         while True:

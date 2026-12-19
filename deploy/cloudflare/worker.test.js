@@ -37,6 +37,7 @@ test('login uses PKCE, nonce, short-lived encrypted transaction and allowlisted 
   const location = new URL(result.headers.get('Location'));
   assert.equal(location.origin, 'https://agrivision-test.auth0.com');
   assert.equal(location.searchParams.get('connection'), 'google-oauth2');
+  assert.equal(location.searchParams.has('prompt'), false);
   assert.equal(location.searchParams.get('code_challenge_method'), 'S256');
   assert.ok(location.searchParams.get('nonce'));
   assert.ok(env.values.has('transaction:' + location.searchParams.get('state')));
@@ -77,9 +78,12 @@ test('valid Auth0 callback creates a session and rejects replay', async () => {
   const env = environment();
   const beginning = await worker.fetch(new Request(origin + '/auth/login'), env);
   assert.equal(new URL(beginning.headers.get('Location')).searchParams.get('connection'), 'AgriVision-Users');
+  assert.equal(new URL(beginning.headers.get('Location')).searchParams.get('prompt'), 'login');
   const transactionCookie = beginning.headers.get('Set-Cookie').split(';')[0];
   const encrypted = transactionCookie.slice(transactionCookie.indexOf('=') + 1);
   const { payload: transaction } = await jwtDecrypt(encrypted, key);
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(transaction.verifier));
+  assert.equal(new URL(beginning.headers.get('Location')).searchParams.get('code_challenge'), Buffer.from(digest).toString('base64url'));
   const { privateKey, publicKey } = await generateKeyPair('RS256');
   const jwk = { ...await exportJWK(publicKey), kid: 'test-key', alg: 'RS256', use: 'sig' };
   const idToken = await new SignJWT({ nonce: transaction.nonce, name: 'امانی' })
@@ -88,7 +92,8 @@ test('valid Auth0 callback creates a session and rejects replay', async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (target, options) => {
     if (new URL(target).pathname === '/oauth/token') {
-      const body = JSON.parse(options.body);
+      assert.equal(options.headers['Content-Type'], 'application/x-www-form-urlencoded');
+      const body = Object.fromEntries(options.body);
       assert.equal(body.code_verifier, transaction.verifier);
       assert.equal(body.redirect_uri, origin + '/auth/callback');
       return Response.json({ id_token: idToken });
@@ -141,4 +146,83 @@ test('bridge requires an approved HTTPS origin and a strong key, with no credent
     assert.equal(result.headers.get('Set-Cookie'), null);
     assert.equal(result.headers.get('X-AgriVision-Origin-Key'), null);
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test('the Pages shell is session protected and sends no credentials to static assets', async()=>{
+  const env = environment();
+  let called=0;
+  env.ASSETS={fetch:async r=>{
+    called++;
+    assert.equal(r.headers.get('Cookie'),null);
+    return new Response('AgriVision dashboard');
+  }};
+  const url = origin + '/static/js/main.test.js';
+  assert.equal((await worker.fetch(new Request(url),env)).status,303);
+  assert.equal(called,0);
+  const Cookie = await authenticated(env);
+  assert.equal(await (await worker.fetch(new Request(url,{headers:{Cookie}}),env)).text(),'AgriVision dashboard');
+  assert.equal(called,1);
+});
+test('only the station can attach, and viewer traffic cannot command hardware', async()=>{
+  const env=environment();
+  env.ORIGIN_SECRET='a'.repeat(64);
+  const calls=[];
+  env.FIELD_STATION={idFromName:()=>1,get:()=>({fetch:async (r,config)=>{
+    calls.push(new Request(r,config));
+    return new Response('ok');
+  }})};
+  const Cookie=await authenticated(env);
+  const health=origin+'/_station/health';
+  assert.equal((await worker.fetch(new Request(health,{headers:{Cookie}}),env)).status,403);
+  const proof={'X-AgriVision-Origin-Key':env.ORIGIN_SECRET};
+  assert.equal((await worker.fetch(new Request(health,{headers:{...proof,Origin:origin}}),env)).status,403);
+  assert.equal((await worker.fetch(new Request(health,{headers:proof}),env)).status,200);
+  assert.equal(calls[0].headers.get('X-AgriVision-Origin-Key'),null);
+  for (const path of ['/mavlink-api/api/flight/arm','/image-api/api/camera/start','/mavlink-api/api/connection/connect','/mavlink-api/api/mission/upload-active']) {
+    const request=new Request(origin+path,{method:'POST',headers:{Origin:origin,Cookie}});
+    assert.equal((await worker.fetch(request,env)).status,403);
+  }
+  const result=await worker.fetch(new Request(origin+'/mavlink-api/api/operations/plan',{method:'POST',
+    headers:{Origin:origin,Cookie,Authorization:'opaque','content-type':'application/json'},body:'{}'}),env);
+  assert.equal(result.status,200);
+  assert.equal(calls.length,2);
+  assert.equal(calls[1].headers.get('Cookie'),null);
+  assert.equal(calls[1].headers.get('Authorization'),null);
+  assert.equal(await calls[1].text(),'{}');
+});
+
+test('the passkey choice opens the database connection without leaking provider error details', async () => {
+  const env = environment();
+  const login = await worker.fetch(new Request(origin + '/login'), env);
+  assert.match(await login.text(), /Password or passkey/);
+  const beginning = await worker.fetch(new Request(origin + '/auth/login'), env);
+  const Cookie = beginning.headers.get('Set-Cookie').split(';')[0];
+  const state = new URL(beginning.headers.get('Location')).searchParams.get('state');
+  const callback = new Request(origin + '/auth/callback?state=' + state +
+    '&error=access_denied&error_description=private-data', {headers:{Cookie}});
+  const denied = await worker.fetch(callback, env);
+  assert.equal(denied.headers.get('Location'), '/login?error=denied');
+  assert.match(denied.headers.get('Set-Cookie'), /Max-Age=0/);
+  assert.ok(![...env.values.keys()].some(k => k.startsWith('session:')));
+});
+
+test('operator check uses fixed endpoints, never exposes responses or forwards secrets', async () => {
+  const env = environment();
+  env.ORIGIN_SECRET = 'k'.repeat(64);
+  const headers = {'X-AgriVision-Origin-Key':env.ORIGIN_SECRET};
+  const url = origin + '/_station/check';
+  const calls = [];
+  env.FIELD_STATION = {idFromName:()=>1, get:()=>({fetch:async (target, options)=>{
+    const req = new Request(target,options);
+    assert.equal(req.headers.has('X-AgriVision-Origin-Key'),false);
+    calls.push(new URL(req.url).pathname);
+    return Response.json({source:'private'}, {status:calls.length===2 ? 503 : 200});
+  }})};
+  assert.equal((await worker.fetch(new Request(url),env)).status,403);
+  assert.equal((await worker.fetch(new Request(url+'?path=/api/telemetry',{headers}),env)).status,403);
+  const degraded = await worker.fetch(new Request(url,{headers}),env);
+  assert.deepEqual(calls,['/image-api/api/camera/status','/mavlink-api/api/connection/status']);
+  assert.equal(degraded.status,503);
+  assert.deepEqual(await degraded.json(),{vision:true,telemetry:false});
+  assert.equal((await worker.fetch(new Request(url,{headers}),env)).status,200);
 });

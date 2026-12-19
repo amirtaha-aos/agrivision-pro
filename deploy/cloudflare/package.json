@@ -4,12 +4,16 @@
   "type": "module",
   "scripts": {
     "test": "node --test",
-    "check": "wrangler deploy --dry-run",
-    "deploy": "wrangler pages deploy pages --project-name agrivision-pro",
+    "check": "wrangler deploy --dry-run --config wrangler.check.jsonc",
+    "station": "node station/connect.mjs",
+    "station:check": "node station/check.mjs",
+    "deploy:station": "wrangler deploy --config station/wrangler.jsonc",
+    "deploy": "npm run build && cd production && test -f wrangler.toml && wrangler pages deploy --project-name agrivision-pro --branch main --no-bundle",
     "build": "node build.mjs"
   },
   "dependencies": {
-    "jose": "^6.1.0"
+    "jose": "^6.1.0",
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",
