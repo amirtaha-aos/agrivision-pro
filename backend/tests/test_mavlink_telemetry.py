@@ -71,3 +71,25 @@ class MAVLinkTelemetryTests(IsolatedAsyncioTestCase):
             status = await mavlink_api.connection_status()
             self.assertEqual(status['heartbeat_age_sec'], 1)
             self.assertTrue(status['telemetry_fresh'])
+
+    async def test_stale_battery_and_position_cannot_appear_current_after_heartbeat(self):
+        connection = mavlink_api.MAVLinkConnection()
+        connection.connected = True
+        connection.telemetry.update(latitude=45, longitude=-75, battery_percentage=0)
+        connection._last_heartbeat_receipt = connection._last_telemetry_receipt = 100
+        connection.position_received_at = connection.battery_received_at = 93
+        with (patch.object(mavlink_api, 'mavlink_conn', connection),
+              patch('mavlink_api.time.monotonic', return_value=101)):
+            old = await mavlink_api.get_telemetry()
+            self.assertTrue(old['telemetry_fresh'])
+            self.assertFalse(old['position_fresh'])
+            self.assertIsNone(old['battery_percentage'])
+            connection.position_received_at = connection.battery_received_at = 100
+            current = await mavlink_api.get_telemetry()
+            self.assertEqual(current['battery_percentage'], 0)
+            self.assertEqual(current['battery_position_age_seconds'], 1)
+            connection._last_heartbeat_receipt = 90
+            lost = await mavlink_api.get_telemetry()
+            self.assertFalse(lost['telemetry_fresh'])
+            self.assertIsNone(lost['battery_percentage'])
+            self.assertGreater(lost['battery_position_age_seconds'], 3)

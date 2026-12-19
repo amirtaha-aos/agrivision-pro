@@ -65,13 +65,38 @@ In **Live Inspection**, choose **AgriVision v2 · motion tracking** for apples o
 
 ### Tests
 
-With the dependencies and the model bundle installed:
+With the dashboard running, check all three services in a second terminal. The command reads telemetry, processes the bundled soybean image and exercises planning, resume, QGroundControl and CSV exports for the published parcels. It does not open a camera, connect to a controller or send flight commands. Without the optional weights it checks the foliage method and prints a warning. Use the same `--port-offset` as the launcher.
+
+```bash
+backend/venv311/bin/python backend/check_running.py
+```
+
+To run the test suites and compile the client and authentication gateway locally:
 
 ```bash
 (cd backend && MPLBACKEND=Agg venv311/bin/python -m unittest discover -s tests)
 CI=true npm test --prefix dashboard -- --watchAll=false --runInBand
 npm run build --prefix dashboard
+npm ci --prefix deploy/cloudflare
+npm test --prefix deploy/cloudflare
+npm run build --prefix deploy/cloudflare
+npm run check --prefix deploy/cloudflare
 ```
+
+### Live inspection and performance checks
+
+The live view selects the v2 orchard detector when its weights are installed. The previous detector remains available for comparisons. The browser requests one frame at a time and sends `transport: "jpeg-v1"`. Each reply carries a four-byte big-endian metadata length, JSON metadata and the JPEG. Existing JSON clients continue to receive inline base64 frames. Camera previews can share a processed frame for 50 ms. Operator snapshots always acquire a new frame.
+
+Run the following checks after installing the corresponding media, annotation sidecars and weights. The soybean test uses the included overhead image. The apple tests require the matching APPLE MOTS clips and labels. The evaluator verifies the media digest, counts skipped frames, and only reports F1 when reference boxes exist.
+
+```bash
+cd backend
+OMP_NUM_THREADS=3 venv311/bin/python benchmark_live_inspection.py --sample soybean-seedling-plot
+OMP_NUM_THREADS=3 venv311/bin/python benchmark_live_inspection.py --sample apple-mots-tracking --sample apple-mots-uav
+OMP_NUM_THREADS=3 venv311/bin/python benchmark_live_inspection.py --detail --sample apple-mots-tracking --sample apple-mots-uav
+```
+
+[Measured runtime and count results](docs/runtime-checks.md) · [Authenticated gateway setup](deploy/cloudflare/README.md)
 
 ## Sources and credits
 

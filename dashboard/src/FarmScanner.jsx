@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Upload, Image as ImageIcon, MapPin, TrendingUp, AlertTriangle, CheckCircle, Download, Loader, TreeDeciduous } from 'lucide-react';
 import FieldOperations from './FieldOperations';
 import { API_CONFIG } from './api/config';
@@ -68,7 +68,8 @@ const FarmScanner = ({ darkMode = false, language, t = (key) => key }) => {
     return points;
   };
 
-  const getPlanPreview = (plan) => {
+  const planPreview = useMemo(() => {
+    const plan = missionPlan;
     const polygon = plan?.polygon_local_m || [];
     const waypoints = plan?.waypoints || [];
     if (!polygon.length || !waypoints.length) {
@@ -101,7 +102,7 @@ const FarmScanner = ({ darkMode = false, language, t = (key) => key }) => {
       viewW,
       viewH
     };
-  };
+  }, [missionPlan]);
 
   const planMission = async () => {
     setError(null);
@@ -482,7 +483,7 @@ const FarmScanner = ({ darkMode = false, language, t = (key) => key }) => {
                 </div>
               </div>
 
-              {getPlanPreview(missionPlan) && (
+              {planPreview && (
                 <div className={`mt-6 rounded-xl border ${borderClass} overflow-hidden ${darkMode ? 'bg-gray-900' : 'bg-slate-50'}`}>
                   <div className="flex items-center justify-between px-5 py-4">
                     <div>
@@ -496,27 +497,27 @@ const FarmScanner = ({ darkMode = false, language, t = (key) => key }) => {
                     </div>
                   </div>
                   <svg
-                    viewBox={`0 0 ${getPlanPreview(missionPlan).viewW} ${getPlanPreview(missionPlan).viewH}`}
+                    viewBox={`0 0 ${planPreview.viewW} ${planPreview.viewH}`}
                     className="w-full h-80"
                     role="img"
                     aria-label="Optimized farm scan flight path"
                   >
                     <polygon
-                      points={getPlanPreview(missionPlan).polygonPoints}
+                      points={planPreview.polygonPoints}
                       fill={darkMode ? 'rgba(34,197,94,0.16)' : 'rgba(34,197,94,0.18)'}
                       stroke={darkMode ? '#86efac' : '#16a34a'}
                       strokeWidth="3"
                     />
                     <polyline
-                      points={getPlanPreview(missionPlan).pathPoints}
+                      points={planPreview.pathPoints}
                       fill="none"
                       stroke={darkMode ? '#38bdf8' : '#0284c7'}
                       strokeWidth="4"
                       strokeLinecap="round"
                       strokeLinejoin="round"
                     />
-                    <circle cx={getPlanPreview(missionPlan).first.x} cy={getPlanPreview(missionPlan).first.y} r="7" fill="#22c55e" />
-                    <circle cx={getPlanPreview(missionPlan).last.x} cy={getPlanPreview(missionPlan).last.y} r="7" fill="#ef4444" />
+                    <circle cx={planPreview.first.x} cy={planPreview.first.y} r="7" fill="#22c55e" />
+                    <circle cx={planPreview.last.x} cy={planPreview.last.y} r="7" fill="#ef4444" />
                   </svg>
                 </div>
               )}

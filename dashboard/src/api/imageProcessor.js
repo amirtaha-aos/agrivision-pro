@@ -27,8 +27,7 @@ export const imageAPI = {
   startCamera: async (source = '0') => {
     const res = await axios.post(
       `${API_CONFIG.IMAGE_API}/api/camera/start`,
-      null,
-      { params: { source } }
+      { source: String(source) }
     );
     return res.data;
   },

@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import LiveCropView from './LiveCropView';
+import LiveCropView, { unpackMessage } from './LiveCropView';
+import { TextDecoder, TextEncoder } from 'util';
 
 test('shows a matching annotated frame and independent session count, and stops its socket', async () => {
   const originalSocket = global.WebSocket;
@@ -135,4 +136,43 @@ test('a late sample catalog cannot start playback after the user selects a local
     global.fetch = originalFetch;
     window.history.replaceState({}, '', previousUrl);
   }
+});
+
+test('one binary frame keeps the JPEG paired with its own metadata', () => {
+  const previous = global.TextDecoder;
+  global.TextDecoder = TextDecoder;
+  try {
+    const header = new TextEncoder().encode(JSON.stringify({type:'frame', visible:12, seconds:4.5}));
+    const bytes = new Uint8Array(4 + header.length + 4);
+    new DataView(bytes.buffer).setUint32(0, header.length);
+    bytes.set(header, 4);
+    bytes.set([255, 216, 255, 217], 4 + header.length);
+    const data = unpackMessage(bytes.buffer);
+    expect(data.image.type).toBe('image/jpeg');
+    expect(data.image.size).toBe(4);
+    expect(data.visible).toBe(12);
+    expect(data.seconds).toBe(4.5);
+    expect(() => unpackMessage(bytes.buffer.slice(0, 7))).toThrow('Incomplete');
+    bytes[0] = 127;
+    expect(() => unpackMessage(bytes.buffer)).toThrow('Invalid');
+  } finally { global.TextDecoder = previous; }
+});
+
+test('automatically selects the installed orchard model and negotiates JPEG transport', async () => {
+  const originalFetch = global.fetch, originalSocket = global.WebSocket;
+  const samples = [{id:'apple-canada-okanagan', title:'Orchard', crop:'apple', available:true, poster_url:'/poster'}];
+  global.fetch = jest.fn().mockResolvedValue({ok:true, json:async () => ({samples, installed_detectors:{'orchard-v2':true}})});
+  const socket = { close:jest.fn(), send:jest.fn() };
+  global.WebSocket = jest.fn(() => socket);
+  try {
+    const view = render(<LiveCropView />);
+    await screen.findByRole('option', {name:'Orchard'});
+    expect(screen.getByLabelText('Apple model')).toHaveValue('orchard-v2');
+    fireEvent.click(screen.getByRole('button', {name:'Start inspection'}));
+    act(() => socket.onopen());
+    expect(JSON.parse(socket.send.mock.calls[0][0])).toMatchObject({detector:'orchard-v2', transport:'jpeg-v1'});
+    act(() => socket.onclose());
+    expect(screen.getByRole('alert')).toHaveTextContent('Live connection ended');
+    view.unmount();
+  } finally { global.fetch = originalFetch; global.WebSocket = originalSocket; }
 });

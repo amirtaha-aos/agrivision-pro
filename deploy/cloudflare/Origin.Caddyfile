@@ -1,0 +1,54 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+(vision) {
+	reverse_proxy 127.0.0.1:{$IMAGE_PORT:8001} {
+		header_up Host 127.0.0.1:{$IMAGE_PORT:8001}
+		header_up Origin http://127.0.0.1:{$IMAGE_PORT:8001}
+	}
+}
+
+(mavlink) {
+	reverse_proxy 127.0.0.1:{$MAVLINK_PORT:8000} {
+		header_up Host 127.0.0.1:{$MAVLINK_PORT:8000}
+		header_up Origin http://127.0.0.1:{$MAVLINK_PORT:8000}
+	}
+}
+
+http://127.0.0.1:8088 {
+	# Run from the repository root. Reject absent keys before routing anything.
+	route {
+		@missing not header_regexp X-AgriVision-Origin-Key "^[A-Za-z0-9_-]{43,128}$"
+		respond @missing 403
+		@invalid not header X-AgriVision-Origin-Key "{$ORIGIN_SECRET}"
+		respond @invalid 403
+		request_header -X-AgriVision-Origin-Key
+
+		handle_path /image-api/* {
+			# Camera inputs (local files, device names, network streams) stay local.
+			@operator path /api/camera/start /api/camera/stop
+			respond @operator 403
+			import vision
+		}
+		handle_path /mavlink-api/* {
+			@operator path /api/connection/connect /api/connection/disconnect /api/flight/* /api/mission/upload-active
+			respond @operator 403
+			import mavlink
+		}
+		handle /ws/telemetry {
+			import mavlink
+		}
+		@imageSocket path /ws/analysis /ws/crop-live
+		handle @imageSocket {
+			import vision
+		}
+		handle {
+			root * dashboard/build
+			encode zstd gzip
+			file_server
+		}
+	}
+}

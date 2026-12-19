@@ -31,25 +31,29 @@ def capture_quality(frame, gain=None):
     scale = min(1., 1280 / max(frame.shape[:2]))
     if scale < 1:
         frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    # BGR uint8 input. Avoid full-frame float64 arrays and two slow reductions
+    # across interleaved channels. A 3x3 cross Laplacian fits exactly in int16.
+    blue, green, red = cv2.split(frame)
+    value = cv2.max(cv2.max(blue, green), red)
     if gain is None:
         gain = exposure_gain(frame)
-    value = frame.max(axis=2)
     low_light = value < minimum_supported_value(gain)
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    raw_sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    _, deviation = cv2.meanStdDev(cv2.Laplacian(gray, cv2.CV_16S))
+    raw_sharpness = float(deviation[0, 0]) ** 2
     sharpness = raw_sharpness * gain * gain
-    clipped = float(np.mean(frame.min(axis=2) > 245))
-    channel_clipped = float(np.mean(value >= 250))
+    clipped = cv2.countNonZero(cv2.inRange(frame, (246, 246, 246), (255, 255, 255))) / value.size
+    channel_clipped = np.count_nonzero(value >= 250) / value.size
     issues = []
     if sharpness < 35 or raw_sharpness < 14:
         issues.append('blur_or_low_texture')
-    if low_light.mean() > .40:
+    if np.count_nonzero(low_light) / value.size > .40:
         issues.append('underexposed')
     if clipped > .25 or channel_clipped > .35:
         issues.append('clipped_highlights')
-    return dict(sharpness=round(sharpness, 2), dark_fraction=round(float(np.mean(value < 30)), 4),
+    return dict(sharpness=round(sharpness, 2), dark_fraction=round(np.count_nonzero(value < 30) / value.size, 4),
                 clipped_fraction=round(clipped, 4), channel_clipped_fraction=round(channel_clipped, 4),
-                light_support_pct=round(float(np.mean(~low_light & (value <= 245))) * 100, 2),
+                light_support_pct=round(np.count_nonzero(~low_light & (value <= 245)) / value.size * 100, 2),
                 exposure_gain=round(gain, 3), issues=issues, thresholds_validated=False)
 
 

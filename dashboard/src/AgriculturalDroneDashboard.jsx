@@ -1,6 +1,6 @@
 // src/AgriculturalDroneDashboard.jsx
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Sprout,
   Battery,
@@ -19,7 +19,10 @@ import {
 
 import { mavlinkAPI } from './api/mavlink';
 import { imageAPI } from './api/imageProcessor';
+import useTelemetry, { measurement } from './useTelemetry';
 import { API_CONFIG } from './api/config';
+
+const sharedDashboard = process.env.REACT_APP_SAME_ORIGIN === '1';
 
 // === Tree growth database for mission config (height in meters, age in years) ===
 const TREE_GROWTH_DB = {
@@ -244,22 +247,10 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
 
   // Connection & telemetry state
   const [isConnected, setIsConnected] = useState(false);
-  const [telemetry, setTelemetry] = useState({
-    gps: 'No Fix',
-    satellites: 0,
-    battery: 100,
-    lat: 0,
-    lon: 0,
-    altitude: 0,
-    speed: 0,
-    heading: 0,
-    mode: 'UNKNOWN',
-    armed: false,
-    timestamp: null,
-  });
+  const statusRequest = useRef(0);
   const [connectionProfiles, setConnectionProfiles] = useState(DEFAULT_CONNECTION_PROFILES);
   const [selectedConnectionProfileId, setSelectedConnectionProfileId] = useState('offline_replay');
-  const [connectionStatus, setConnectionStatus] = useState({
+  const [reportedStatus, setConnectionStatus] = useState({
     connected: false,
     connection_mode: 'offline',
     telemetry_fresh: false,
@@ -267,6 +258,9 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
     autopilot: null,
     vehicle_type: null,
   });
+  const { sample } = useTelemetry(isConnected && (reportedStatus.connected_at || reportedStatus.connection_string || 'drone'));
+  const telemetry = sample || {};
+  const connectionStatus = { ...reportedStatus, telemetry_fresh: Boolean(sample && reportedStatus.telemetry_fresh) };
   const [connectionFeedback, setConnectionFeedback] = useState('');
   const [missionFeedback, setMissionFeedback] = useState('');
   const [isConnecting, setIsConnecting] = useState(false);
@@ -336,7 +330,7 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
     connectionStatus.connected &&
     selectedConnectionProfile.connection_string &&
     connectionStatus.connection_string !== selectedConnectionProfile.connection_string;
-  const directFlightEnabled = connectionStatus.direct_flight_enabled === true;
+  const directFlightEnabled = !sharedDashboard && connectionStatus.direct_flight_enabled === true;
   const flightControlsEnabled = directFlightEnabled && isConnected && connectionStatus.telemetry_fresh;
   let flightControlStatusText = t('flight_controls_ready_message');
   if (!directFlightEnabled) {
@@ -365,8 +359,10 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
         : t('capture_ready_message');
 
   const refreshConnectionStatus = async (profiles = DEFAULT_CONNECTION_PROFILES) => {
+    const sequence = ++statusRequest.current;
     try {
       const status = await mavlinkAPI.getStatus();
+      if (sequence !== statusRequest.current) return;
       setConnectionStatus(status);
       setIsConnected(Boolean(status.connected));
 
@@ -380,6 +376,7 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
         }
       }
     } catch (error) {
+      if (sequence !== statusRequest.current) return;
       setConnectionStatus({
         connected: false,
         connection_mode: 'offline',
@@ -422,15 +419,14 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
       }
 
       setConnectionProfiles(profiles);
-      await refreshConnectionStatus(profiles);
-      await refreshCameraStatus();
+      await Promise.all([refreshConnectionStatus(profiles), refreshCameraStatus()]);
+      if (cancelled) return;
 
       try {
         const sessionState = await mavlinkAPI.listMissionSessions();
-        if (sessionState?.active_session_id) {
+        if (!cancelled && sessionState?.active_session_id) {
           setActiveMissionSessionId(sessionState.active_session_id);
           try {
-            await mavlinkAPI.activateMissionSession(sessionState.active_session_id);
             const sessionDetails = await mavlinkAPI.getMissionSession(sessionState.active_session_id);
             if (sessionDetails?.snapshot?.mission_data?.waypoints?.length) {
               setFlightData(buildFlightDataFromSnapshot(sessionDetails.snapshot));
@@ -452,62 +448,10 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
 
     return () => {
       cancelled = true;
+      statusRequest.current += 1;
       clearInterval(interval);
     };
   }, []);
-
-  // =========================
-  // Telemetry WebSocket (real backend data)
-  // =========================
-  useEffect(() => {
-    if (!isConnected) return;
-
-    const ws = new WebSocket(API_CONFIG.MAVLINK_WS);
-
-    ws.onopen = () => {
-      console.log('Telemetry WebSocket connected');
-    };
-
-    ws.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data);
-
-        // Ignore error messages from backend
-        if (data.error || data.connected === false) {
-          return;
-        }
-
-        setTelemetry((prev) => ({
-          ...prev,
-          gps: data.gps_status || prev.gps,
-          satellites: data.satellites ?? prev.satellites,
-          battery: data.battery_percentage ?? prev.battery,
-          lat: data.latitude ?? prev.lat,
-          lon: data.longitude ?? prev.lon,
-          altitude: data.altitude_relative ?? data.altitude ?? prev.altitude,
-          speed: data.ground_speed ?? prev.speed,
-          heading: data.heading ?? prev.heading,
-          mode: data.mode ?? prev.mode,
-          armed: data.armed ?? prev.armed,
-          timestamp: data.timestamp ?? prev.timestamp,
-        }));
-      } catch (e) {
-        console.error('Error parsing telemetry', e);
-      }
-    };
-
-    ws.onerror = (e) => {
-      console.error('Telemetry WebSocket error', e);
-    };
-
-    ws.onclose = () => {
-      console.log('Telemetry WebSocket closed');
-    };
-
-    return () => {
-      ws.close();
-    };
-  }, [isConnected]);
 
   // =========================
   // Analysis WebSocket (YOLO + CV) – active while camera is on
@@ -817,10 +761,7 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
       await imageAPI.setMode('both');
       await refreshCameraStatus();
     } catch (err) {
-      console.error(err);
-      setCameraError(
-        err.response?.data?.message || err.message || t('error_camera_stream')
-      );
+      setCameraError(err.response?.data?.detail || err.response?.data?.message || t('error_camera_stream'));
       setIsCameraOn(false);
     }
   };
@@ -1043,6 +984,7 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
               </div>
             </div>
 
+            {sharedDashboard && <p className="text-sm">Change the flight link and operate the aircraft from the local station.</p>}
             {profileMismatch && (
               <div className={`${activeDarkMode ? 'bg-amber-900/30 border-amber-700 text-amber-100' : 'bg-amber-50 border-amber-200 text-amber-800'} border rounded-lg p-3 text-sm flex items-start gap-2`}>
                 <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
@@ -1060,9 +1002,9 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
               <button
                 type="button"
                 onClick={handleConnectProfile}
-                disabled={isConnecting || isOfflineProfile}
+                disabled={sharedDashboard || isConnecting || isOfflineProfile}
                 className={`px-5 py-2.5 rounded-lg text-sm font-semibold transition-all ${
-                  isConnecting || isOfflineProfile
+                  sharedDashboard || isConnecting || isOfflineProfile
                     ? activeDarkMode
                       ? 'bg-gray-700 text-gray-400 cursor-not-allowed'
                       : 'bg-gray-200 text-gray-500 cursor-not-allowed'
@@ -1199,7 +1141,7 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
                     ? 'border-gray-600 text-gray-500 cursor-not-allowed'
                     : 'border-gray-300 text-gray-400 cursor-not-allowed'
               }`}
-              disabled={!isConnected}
+              disabled={sharedDashboard || !isConnected}
             >
               {t('disconnect')}
             </button>
@@ -1260,7 +1202,7 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
                   : t('offline_planning_only_message')}
               </div>
               <div className={`text-xs mt-1 ${activeDarkMode ? 'text-gray-300' : 'text-gray-500'}`}>
-                {t('battery')} {telemetry.battery.toFixed(0)}%
+                {t('battery')} {measurement(telemetry.battery, 0, '%')}
               </div>
             </div>
           </div>
@@ -1290,24 +1232,24 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
                   : 'bg-red-100 text-red-700'
             }`}
           >
-            {telemetry.gps}
+            {telemetry.gps || '—'}
           </span>
         </div>
         <div className="space-y-3 text-sm">
           <div className="flex justify-between items-center">
             <span className={activeDarkMode ? 'text-gray-400' : 'text-gray-500'}>{t('satellites')}</span>
-            <span className={`font-bold ${activeDarkMode ? 'text-green-300' : 'text-green-700'}`}>{telemetry.satellites}</span>
+            <span className={`font-bold ${activeDarkMode ? 'text-green-300' : 'text-green-700'}`}>{telemetry.satellites ?? '—'}</span>
           </div>
           <div className="flex justify-between items-center">
             <span className={activeDarkMode ? 'text-gray-400' : 'text-gray-500'}>{t('latitude')}</span>
             <span className={`font-mono text-sm font-bold ${activeDarkMode ? 'text-green-300' : 'text-green-700'}`}>
-              {telemetry.lat.toFixed(6)}°
+              {measurement(telemetry.lat, 6, '°')}
             </span>
           </div>
           <div className="flex justify-between items-center">
             <span className={activeDarkMode ? 'text-gray-400' : 'text-gray-500'}>{t('longitude')}</span>
             <span className={`font-mono text-sm font-bold ${activeDarkMode ? 'text-green-300' : 'text-green-700'}`}>
-              {telemetry.lon.toFixed(6)}°
+              {measurement(telemetry.lon, 6, '°')}
             </span>
           </div>
         </div>
@@ -1321,7 +1263,7 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
             {t('battery')}
           </h3>
           <span className={`text-2xl font-bold ${activeDarkMode ? 'text-green-300' : 'text-green-700'}`}>
-            {telemetry.battery.toFixed(1)}%
+            {measurement(telemetry.battery, 1, '%')}
           </span>
         </div>
         <div className={`w-full ${activeDarkMode ? 'bg-gray-700' : 'bg-gray-200'} rounded-full h-3 overflow-hidden`}>
@@ -1329,7 +1271,7 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
             className={`h-full transition-all duration-500 ${
               telemetry.battery > 50 ? 'bg-green-500' : telemetry.battery > 20 ? 'bg-amber-500' : 'bg-red-500'
             }`}
-            style={{ width: `${telemetry.battery}%` }}
+            style={{ width: `${telemetry.battery ?? 0}%` }}
           />
         </div>
       </div>
@@ -1344,13 +1286,13 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
           <div className="flex justify-between items-center">
             <span className={activeDarkMode ? 'text-gray-400' : 'text-gray-500'}>{t('altitude')}</span>
             <span className={`font-bold ${activeDarkMode ? 'text-blue-300' : 'text-blue-600'}`}>
-              {telemetry.altitude.toFixed(1)} m
+              {measurement(telemetry.altitude, 1, ' m')}
             </span>
           </div>
           <div className="flex justify-between items-center">
             <span className={activeDarkMode ? 'text-gray-400' : 'text-gray-500'}>{t('ground_speed')}</span>
             <span className={`font-bold ${activeDarkMode ? 'text-blue-300' : 'text-blue-600'}`}>
-              {telemetry.speed.toFixed(1)} m/s
+              {measurement(telemetry.speed, 1, ' m/s')}
             </span>
           </div>
         </div>
@@ -1532,7 +1474,7 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
                         {uploadedOrigin.latitude.toFixed(6)}, {uploadedOrigin.longitude.toFixed(6)}
                       </div>
                       <div className={`text-xs mt-1 ${activeDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>
-                        {t('live_aircraft_position')}: {telemetry.lat.toFixed(6)}, {telemetry.lon.toFixed(6)}
+                        {t('live_aircraft_position')}: {measurement(telemetry.lat, 6, '')}, {measurement(telemetry.lon, 6, '')}
                       </div>
                     </>
                   ) : (
@@ -1971,7 +1913,7 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
 
         <p className={`text-sm ${activeDarkMode ? 'text-gray-300' : 'text-gray-600'} mb-4`}>
           {t('camera_description')}
-          (<code className="mx-1">/api/camera/stream</code>) {t('while_yolo_cv_run')}.
+          {sharedDashboard ? ' Camera inputs are managed at the local station.' : ' ' + t('while_yolo_cv_run') + '.'}
         </p>
 
         <div className="mb-4">
@@ -1979,12 +1921,13 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
             {t('camera_source_label')}
           </label>
           <input
-            type="text"
-            value={cameraSource}
+            type={cameraSource.includes('://') ? 'password' : 'text'}
+            autoComplete="off"
+            value={sharedDashboard ? (cameraStatus.source ?? '') : cameraSource}
             onChange={(e) => setCameraSource(e.target.value)}
             className={`w-full px-4 py-3 border-2 ${activeDarkMode ? 'border-gray-600 bg-gray-700 text-white focus:border-emerald-500' : 'border-green-200 bg-white focus:border-green-500'} rounded-lg focus:outline-none`}
             placeholder={t('camera_source_placeholder')}
-            disabled={isCameraOn}
+            disabled={sharedDashboard || isCameraOn}
           />
         </div>
 
@@ -1993,7 +1936,7 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
             type="button"
             onClick={startCamera}
             className={`px-5 py-2 rounded-lg text-sm font-semibold ${activeDarkMode ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-green-600 hover:bg-green-700'} text-white transition-all disabled:opacity-50`}
-            disabled={isCameraOn}
+            disabled={sharedDashboard || isCameraOn}
           >
             {t('start_drone_camera')}
           </button>
@@ -2001,7 +1944,7 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
             type="button"
             onClick={stopCamera}
             className={`px-5 py-2 rounded-lg text-sm font-semibold border ${activeDarkMode ? 'border-red-500 text-red-400 hover:bg-red-900 hover:bg-opacity-30' : 'border-red-500 text-red-600 hover:bg-red-50'} transition-all disabled:opacity-50`}
-            disabled={!isCameraOn}
+            disabled={sharedDashboard || !isCameraOn}
           >
             {t('stop_camera')}
           </button>
@@ -2028,13 +1971,13 @@ const AgriculturalDroneDashboard = ({ darkMode = false, t = (key) => key }) => {
               {t('telemetry_label')}: {connectionStatus.telemetry_fresh ? t('telemetry_live') : t('telemetry_stale')}
             </div>
             <div>
-              GPS: {telemetry.lat.toFixed(6)}, {telemetry.lon.toFixed(6)}
+              GPS: {measurement(telemetry.lat, 6, '')}, {measurement(telemetry.lon, 6, '')}
             </div>
             <div>
               {t('camera_mode_label')}: {cameraStatus.mode || 'both'}
             </div>
             <div>
-              {t('camera_source_label')}: {cameraStatus.source ?? cameraSource}
+              {t('camera_source_label')}: {cameraStatus.source ?? (isCameraOn ? cameraStatus.source_kind : '—')}
             </div>
           </div>
         </div>

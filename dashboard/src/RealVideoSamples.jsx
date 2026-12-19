@@ -16,7 +16,7 @@ export default function RealVideoSamples({ darkMode, language = 'en' }) {
     const ac = new AbortController();
     fetch(api, { signal: ac.signal }).then(async r => {
       if (!r.ok) throw new Error('Real-video library unavailable (8001)');
-      const data = await r.json(); setSamples(data.samples.filter(sample => sample.kind !== 'image'));
+      const data = await r.json(); setSamples(data.samples.filter(sample => sample.kind !== 'image' && sample.available));
     }).catch(e => { if (e.name !== 'AbortError') setError(e.message); })
       .finally(() => { if (!ac.signal.aborted) setLoading(false); });
     return () => { ac.abort(); controller.current?.abort(); };
@@ -49,14 +49,14 @@ export default function RealVideoSamples({ darkMode, language = 'en' }) {
   return <section aria-label="Real farm video tests" className={`rounded-xl border p-4 mb-6 ${darkMode ? 'border-gray-600 bg-gray-900/30' : 'border-emerald-400/50 bg-emerald-50/60'}`}>
     <div className="flex flex-wrap justify-between gap-2 mb-2">
       <h3 className="text-xl font-bold">{txt('Real farm videos · try the pipeline', 'ویدیوهای واقعی مزرعه · آزمایش پردازش')}</h3>
-      <span className="text-xs rounded-full px-3 py-1 bg-emerald-950 text-emerald-50">{txt('Real footage · no ground-truth labels', 'تصاویر واقعی · بدون برچسب زمینی')}</span>
+      <span className="text-xs rounded-full px-3 py-1 bg-emerald-950 text-emerald-50">{txt('Real footage · no verified disease labels', 'تصاویر واقعی · بدون برچسب زمینی')}</span>
     </div>
     <p className="text-sm mb-4">{txt('Play, analyze, or review results from licensed farm footage. The test measures RGB and frame quality. Crop and capture details come from the sources.', 'ویدیوهای مجاز مزرعه را پخش یا تحلیل کنید و نتیجهٔ ذخیره‌شده را ببینید. آزمون شاخص‌های RGB و کیفیت فریم را می‌سنجد. مشخصات محصول و ضبط از منابع ویدیو آمده است.')}</p>
     {loading && <p role="status">{txt('Loading videos…', 'در حال بارگذاری ویدیوها…')}</p>}
     {!loading && !error && samples.length === 0 && <p>{txt('No local videos installed yet.', 'هنوز ویدیوی محلی نصب نشده است.')}</p>}
     <div className="grid md:grid-cols-2 xl:grid-cols-4 gap-4">
       {samples.map(sample => <article key={sample.id} className={`min-w-0 rounded-xl border overflow-hidden ${darkMode ? 'border-gray-600' : 'border-emerald-300'}`}>
-        <video aria-label={fa ? sample.title_fa : sample.title} controls muted playsInline preload="metadata" poster={`${API_CONFIG.IMAGE_API}${sample.poster_url}`}
+        <video aria-label={fa ? sample.title_fa : sample.title} controls muted playsInline preload="none" poster={`${API_CONFIG.IMAGE_API}${sample.poster_url}`}
           src={`${API_CONFIG.IMAGE_API}${sample.media_url}`} className="w-full aspect-video bg-emerald-950 object-contain" />
         <div className="p-3 space-y-2">
           <h4 className="font-semibold">{fa ? sample.title_fa : sample.title}</h4>

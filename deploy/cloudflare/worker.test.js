@@ -108,3 +108,37 @@ test('valid Auth0 callback creates a session and rejects replay', async () => {
     assert.equal(replay.headers.get('Location'), '/login?error=signin');
   } finally { globalThis.fetch = originalFetch; }
 });
+
+test('bridge requires an approved HTTPS origin and a strong key, with no credential forwarding', async () => {
+  const env = environment();
+  const Cookie = await authenticated(env);
+  const headers = { Cookie, Origin: origin, Authorization: 'Bearer test', 'X-AgriVision-Origin-Key':'browser-input' };
+  const path = '/image-api/api/camera/status?detail=1';
+  const originalFetch = globalThis.fetch;
+  let received;
+  globalThis.fetch = async request => {
+    received = request;
+    return new Response('ok', {headers:{'Set-Cookie':'untrusted', 'X-AgriVision-Origin-Key':'untrusted'}});
+  };
+  try {
+    env.ORIGIN_SECRET = 'k'.repeat(48);
+    for (const value of ['https://unrelated.test', 'http://host.trycloudflare.com',
+      'https://host.trycloudflare.com/different', 'https://host.trycloudflare.com@unrelated.test']) {
+      env.ORIGIN_URL = value;
+      assert.equal((await worker.fetch(new Request(origin + path, {headers}),env)).status,503);
+    }
+    env.ORIGIN_URL = 'https://agri-test.trycloudflare.com';
+    assert.equal((await worker.fetch(new Request(origin + path, {headers}),{...env,ORIGIN_SECRET:''})).status,503);
+    assert.equal(received, undefined);
+    const result = await worker.fetch(new Request(origin + path, {headers}),env);
+    assert.equal(result.status, 200);
+    assert.equal(received.url, env.ORIGIN_URL + path);
+    assert.equal(received.redirect, 'manual');
+    assert.equal(received.headers.get('Cookie'), null);
+    assert.equal(received.headers.get('Authorization'), null);
+    assert.equal(received.headers.get('X-AgriVision-Origin-Key'), env.ORIGIN_SECRET);
+    assert.equal(received.headers.get('Origin'), 'http://127.0.0.1:8088');
+    assert.equal(result.headers.get('Set-Cookie'), null);
+    assert.equal(result.headers.get('X-AgriVision-Origin-Key'), null);
+  } finally { globalThis.fetch = originalFetch; }
+});

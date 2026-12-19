@@ -105,7 +105,13 @@ def make_sample_router(analyze_video):
                 entry['last_test']=dict(evidence,summary=report['summary'],
                     current_code=evidence.get('analysis_revision')==revision)
             entries.append(entry)
-        return dict(samples=entries,validation='depends_on_sample')
+        weights = ROOT.parent.parent / 'models' / 'field_research'
+        installed = {
+            'orchard': (weights / 'apple_fruit_uav.pt').is_file(),
+            'orchard-v2': (weights / 'apple_fruit_uav_v2.pt').is_file(),
+            'soy-seedlings': (weights / 'soybean_seedlings_uav.pt').is_file(),
+        }
+        return dict(samples=entries, validation='depends_on_sample', installed_detectors=installed)
 
     @router.api_route('/{sample_id}/video',methods=['GET','HEAD'])
     def media(sample_id:str,request:Request):

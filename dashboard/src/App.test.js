@@ -6,8 +6,15 @@ import { imageAPI } from './api/imageProcessor';
 
 const welcomeKey = 'agrivision-welcome-seen';
 
-beforeEach(() => localStorage.setItem(welcomeKey, '1'));
-afterEach(() => localStorage.removeItem(welcomeKey));
+beforeEach(() => {
+  localStorage.setItem(welcomeKey, '1');
+  global.fetch = jest.fn().mockResolvedValue({ok:false});
+});
+afterEach(() => {
+  localStorage.removeItem(welcomeKey);
+  window.history.replaceState(null, '', '/');
+  delete global.fetch;
+});
 
 test('renders AgriVision dashboard shell', () => {
   render(<App />);
@@ -46,8 +53,14 @@ test('the original welcome runs once and Drone Control opens immediately on ever
     expect(screen.getByRole('heading', { name:'Drone Control' })).toBeVisible();
     expect(screen.queryByText('Welcome to')).not.toBeInTheDocument();
 
+    expect(window.location.search).toBe('?view=drone');
     view.unmount();
-    render(<App />);
+    await act(async () => { render(<App />); });
+    expect(screen.getByRole('heading', { name:'Drone Control' })).toBeVisible();
+    act(() => {
+      window.history.replaceState(null, '', '/?view=scanner');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
     expect(screen.getByRole('heading', { name:/automated farm scanner/i })).toBeVisible();
     expect(screen.queryByText('Welcome to')).not.toBeInTheDocument();
   } finally {
@@ -82,7 +95,8 @@ test('the drone header distinguishes stale telemetry from a live link and recove
   jest.spyOn(mavlinkAPI, 'listMissionSessions').mockResolvedValue({});
   jest.spyOn(imageAPI, 'getCameraStatus').mockResolvedValue({processing:false});
   const originalSocket = window.WebSocket;
-  window.WebSocket = class { close() {} };
+  const sockets = [];
+  window.WebSocket = class { constructor() { sockets.push(this); } close() {} };
   const labels = {telemetry_stale:'Telemetry stale', telemetry_live:'Telemetry live'};
   const t = key => labels[key] || key;
   try {
@@ -94,10 +108,38 @@ test('the drone header distinguishes stale telemetry from a live link and recove
     expect(badge).toHaveClass('text-amber-200');
     readStatus.mockResolvedValue({...controller, telemetry_fresh:true, heartbeat_age_sec:.2});
     await act(async () => { jest.advanceTimersByTime(3000); });
+    // A successful HTTP poll alone cannot make a silent stream live.
+    expect(badge).toHaveTextContent('Telemetry stale');
+    act(() => sockets[0].onmessage({data:JSON.stringify({connected:true, telemetry_fresh:true})}));
     expect(badge).toHaveTextContent('Telemetry live');
     expect(badge).toHaveClass('text-emerald-300');
   } finally {
     window.WebSocket = originalSocket;
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+  }
+});
+
+test('navigation clears recording parameters and preserves unrelated query values', async () => {
+  window.history.replaceState(null, '', '/?view=live&sample=missing&model=orchard&reference=1&site=test');
+  const view = render(<App />);
+  await screen.findByRole('heading', {name:'Live crop inspection'});
+  fireEvent.click(screen.getByRole('button', {name:'Farm Scanner'}));
+  expect(window.location.search).toEqual('?view=scanner&site=test');
+  view.unmount();
+});
+
+test('blocked storage does not prevent the scanner from opening', async () => {
+  jest.useFakeTimers();
+  const denied = () => { throw new DOMException('Storage denied', 'SecurityError'); };
+  jest.spyOn(Storage.prototype, 'getItem').mockImplementation(denied);
+  jest.spyOn(Storage.prototype, 'setItem').mockImplementation(denied);
+  try {
+    render(<App />);
+    await act(async () => { jest.advanceTimersByTime(9000); });
+    expect(screen.getByRole('heading', {name:/automated farm scanner/i})).toBeVisible();
+    expect(screen.getByRole('heading', {name:/Field operations/i})).toBeVisible();
+  } finally {
     jest.restoreAllMocks();
     jest.useRealTimers();
   }

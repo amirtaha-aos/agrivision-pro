@@ -157,19 +157,30 @@ export default {
     if ((upgrade || !['GET', 'HEAD'].includes(request.method)) && request.headers.get('Origin') !== config.origin) {
       return response('Open this operation from the AgriVision dashboard.', 403);
     }
-    if (!env.AGRIVISION_ORIGIN) return response('The AgriVision backend is unavailable.', 503);
-    const target = new URL('http://127.0.0.1:8088');
+    const privateOrigin = env.AGRIVISION_ORIGIN;
+    const localOrigin = 'http://127.0.0.1:8088';
+    // Quick tunnels are an optional operator-run bridge. Never accept an origin
+    // address from the incoming request or follow redirects with the origin key.
+    if (!privateOrigin && (!/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(env.ORIGIN_URL || '') ||
+        !/^[A-Za-z0-9_-]{43,128}$/.test(env.ORIGIN_SECRET || ''))) {
+      return response('The AgriVision backend is unavailable.', 503);
+    }
+    const target = new URL(privateOrigin ? localOrigin : env.ORIGIN_URL);
     target.pathname = url.pathname;
     target.search = url.search;
     const upstream = new Request(target, request);
-    for (const name of ['Cookie', 'Authorization', 'Cf-Access-Jwt-Assertion', 'Cf-Access-Authenticated-User-Email']) upstream.headers.delete(name);
-    if (request.headers.has('Origin')) upstream.headers.set('Origin', target.origin);
+    for (const name of ['Cookie', 'Authorization', 'Cf-Access-Jwt-Assertion', 'Cf-Access-Authenticated-User-Email',
+      'X-AgriVision-Origin-Key', 'X-Forwarded-Host', 'Host']) upstream.headers.delete(name);
+    if (!privateOrigin) upstream.headers.set('X-AgriVision-Origin-Key', env.ORIGIN_SECRET);
+    if (request.headers.has('Origin')) upstream.headers.set('Origin', localOrigin);
     try {
-      const result = await env.AGRIVISION_ORIGIN.fetch(new Request(upstream, { redirect: 'manual' }));
+      const outgoing = new Request(upstream, { redirect: 'manual' });
+      const result = await (privateOrigin ? privateOrigin.fetch(outgoing) : fetch(outgoing));
       if (result.status === 101) return result;
       const secured = new Response(result.body, result);
       for (const [name, value] of Object.entries(headers)) secured.headers.set(name, value);
       secured.headers.delete('Set-Cookie');
+      secured.headers.delete('X-AgriVision-Origin-Key');
       const location = secured.headers.get('Location');
       if (location?.startsWith(target.origin + '/')) secured.headers.set('Location', config.origin + location.slice(target.origin.length));
       return secured;

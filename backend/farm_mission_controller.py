@@ -276,7 +276,7 @@ class FarmMissionController:
         )
 
         mission_plan = {
-            "mission_id": f"FARM_SCAN_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
+            "mission_id": f"FARM_SCAN_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}",
             "farm_area_hectares": round(hectares, 3),
             "flight_altitude": altitude,
             "waypoints": waypoints,

@@ -8,6 +8,9 @@ post-flight analysis, reports, and exports can all point at the same session.
 from __future__ import annotations
 
 import json
+import os
+import re
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,7 +27,23 @@ class MissionSessionStore:
         self.active_session_file = self.root_dir / "active_session.json"
 
     def _session_path(self, session_id: str) -> Path:
+        if not isinstance(session_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', session_id) or session_id == 'active_session':
+            raise FileNotFoundError("Invalid mission identifier")
         return self.root_dir / f"{session_id}.json"
+
+    def _write(self, path: Path, payload):
+        # Readers must see the previous snapshot or the complete replacement.
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=self.root_dir, delete=False) as out:
+                temp = Path(out.name)
+                json.dump(payload, out, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temp, path)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
 
     def _json_safe(self, value: Any) -> Any:
         """Convert numpy-style scalar values into plain JSON-safe Python types."""
@@ -44,7 +63,7 @@ class MissionSessionStore:
 
         session_id = snapshot["mission_data"]["mission_id"]
         path = self._session_path(session_id)
-        path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._write(path, snapshot)
         return snapshot
 
     def load(self, session_id: str) -> FarmMissionController:
@@ -105,10 +124,9 @@ class MissionSessionStore:
             "session_id": session_id,
             "updated_at": datetime.now().isoformat()
         }
-        self.active_session_file.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8"
-        )
+        if not self._session_path(session_id).is_file():
+            raise FileNotFoundError("Cannot activate an unsaved mission")
+        self._write(self.active_session_file, payload)
 
     def get_active_session_id(self) -> Optional[str]:
         if not self.active_session_file.exists():

@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import math
+import struct
 import time
 from io import BytesIO
 from urllib.parse import urlparse
@@ -100,7 +101,7 @@ def decode_jpeg(data):
     return frame
 
 
-def render(frame, crop, view, tracks, detailed, aerial_confirmed=False, *, detector='legacy', still=False):
+def render(frame, crop, view, tracks, detailed, aerial_confirmed=False, *, detector='legacy', still=False, binary=False):
     h,w = frame.shape[:2]
     if h*w>9000000:
         raise ValueError('Video resolution exceeds 9 megapixels')
@@ -114,8 +115,16 @@ def render(frame, crop, view, tracks, detailed, aerial_confirmed=False, *, detec
     ok,jpeg = cv2.imencode('.jpg',frame,[cv2.IMWRITE_JPEG_QUALITY,78])
     if not ok:
         raise ValueError('Could not encode the output frame')
-    return dict(result, quality=quality, still=still, analysis_skipped=not usable, image=base64.b64encode(jpeg).decode('ascii'),
+    return dict(result, quality=quality, still=still, analysis_skipped=not usable, image=jpeg.tobytes() if binary else base64.b64encode(jpeg).decode('ascii'),
                 width=frame.shape[1], height=frame.shape[0])
+
+
+def pack_frame(result, seconds):
+    """One message per frame, so metadata cannot drift away from its JPEG."""
+    meta = {k: v for k, v in result.items() if k != 'image'}
+    meta.update(type='frame', seconds=seconds)
+    header = json.dumps(meta, separators=(',', ':'), allow_nan=False).encode('utf-8')
+    return b''.join((struct.pack('!I', len(header)), header, result['image']))
 
 
 def live_router(camera_frame):
@@ -139,6 +148,7 @@ def live_router(camera_frame):
                 opts=await asyncio.wait_for(socket.receive_json(),20)
                 if not isinstance(opts,dict):
                     raise ValueError('Select a video source')
+                binary = opts.get('transport') == 'jpeg-v1'
                 source=opts.get('source')
                 crop=opts.get('crop','apple')
                 view=opts.get('view','crop')
@@ -191,10 +201,13 @@ def live_router(camera_frame):
                             stamp=time.monotonic()-start
                     result = await asyncio.to_thread(render, frame, crop, view, tracks, detailed,
                                                      aerial_confirmed, detector=detector,
-                                                     still=bool(playback and playback.still))
+                                                     still=bool(playback and playback.still), binary=binary)
                     if result['mode'] in ('apple', 'soy_seedlings'):
                         result.update(reference)
-                    await socket.send_json(dict(result,type='frame',seconds=stamp))
+                    if binary:
+                        await socket.send_bytes(pack_frame(result, stamp))
+                    else:
+                        await socket.send_json(dict(result, type='frame', seconds=stamp))
             except (WebSocketDisconnect, ConnectionClosed):
                 return
             except (ValueError, HTTPException, RuntimeError, cv2.error, asyncio.TimeoutError) as exc:

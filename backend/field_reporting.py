@@ -4,6 +4,8 @@ from typing import Annotated, Literal
 import numpy as np
 from pydantic import BaseModel, Field, ConfigDict, StringConstraints
 from scipy.stats import t
+from scipy.spatial import cKDTree
+from shapely import prepare
 from shapely.geometry import Polygon, Point, box
 from survey_operations import GPS
 from survey_geometry import _latlon_to_local, _local_to_latlon
@@ -43,6 +45,7 @@ def field_report(request, footprint=None, *, source=None):
     polygon = Polygon([_latlon_to_local(p.lat,p.lon,*origin) for p in request.boundary])
     if not polygon.is_valid or polygon.area<25:
         raise ValueError('Invalid farm boundary')
+    prepare(polygon)
     grouped = {}
     for o in request.observations:
         xy = _latlon_to_local(o.lat,o.lon,*origin)
@@ -55,7 +58,7 @@ def field_report(request, footprint=None, *, source=None):
     plants = []
     priority_observations = {}
     for identity,entries in grouped.items():
-        xy = np.mean([v[0] for v in entries],axis=0)
+        xy = entries[0][0] if len(entries) == 1 else np.mean([v[0] for v in entries], axis=0)
         # Use the highest observed concern to avoid averaging away a visible symptom.
         observation = min(
             (entry[1] for entry in entries),
@@ -64,10 +67,11 @@ def field_report(request, footprint=None, *, source=None):
         priority_observations[identity] = observation
         concern = observation.concern
         lat,lon = _local_to_latlon(*xy,*origin)
-        plants.append(dict(id=identity,lat=lat,lon=lon,concern=concern,xy=xy.tolist(),
+        plants.append(dict(id=identity,lat=lat,lon=lon,concern=concern,xy=list(xy),
                            evidence=sorted(set(v[1].source_image for v in entries)),
                            location_methods=sorted(set(v[1].location_method for v in entries))))
     xy = np.array([p['xy'] for p in plants]).reshape(-1,2);scores=np.array([p['concern'] for p in plants])
+    index = cKDTree(xy) if len(xy) else None
     x0,y0,x1,y1 = polygon.bounds
     if math.ceil((x1-x0)/request.grid_m)*math.ceil((y1-y0)/request.grid_m)>10000:
         raise ValueError('Choose a larger grid cell size; maximum 10000 cells')
@@ -78,18 +82,19 @@ def field_report(request, footprint=None, *, source=None):
             cell=box(x,y,x+request.grid_m,y+request.grid_m).intersection(polygon)
             if cell.is_empty or cell.area==0:
                 continue
-            centre=cell.representative_point()
-            distance=np.linalg.norm(xy-np.array([centre.x,centre.y]),axis=1)
-            near=distance<=request.radius_m
-            concern=None
-            within_coverage = coverage is None or coverage.covers(cell)
-            # A single observation supports its own cell. Neighbours require multiple observations.
-            nearby_count = int(near.sum())
-            point_in_cell = nearby_count == 1 and cell.covers(Point(xy[near][0]))
-            if within_coverage and (nearby_count >= 2 or point_in_cell):
-                weights=1/np.maximum(distance[near],1)**2
-                concern=float(np.average(scores[near],weights=weights))
-                supported_area+=cell.area
+            concern = None
+            nearby_count = 0
+            if index is not None and (coverage is None or coverage.covers(cell)):
+                centre = cell.representative_point()
+                point = (centre.x, centre.y)
+                # Retain input order so the weighted reduction stays reproducible.
+                near = index.query_ball_point(point, request.radius_m, return_sorted=True)
+                nearby_count = len(near)
+                if nearby_count >= 2 or (nearby_count == 1 and cell.covers(Point(xy[near[0]]))):
+                    distance = np.linalg.norm(xy[near] - point, axis=1)
+                    weights = 1 / np.maximum(distance, 1)**2
+                    concern = float(np.average(scores[near], weights=weights))
+                    supported_area += cell.area
             # Convert clipped rings, including concave multi-polygons, to geographic GeoJSON.
             def ring(coords):
                 return [[lon,lat] for lat,lon in [_local_to_latlon(a,b,*origin) for a,b in coords]]

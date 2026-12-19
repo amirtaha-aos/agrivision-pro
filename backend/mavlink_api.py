@@ -1142,23 +1142,33 @@ async def connection_status():
 
 # ===== TELEMETRY ENDPOINTS =====
 
+def _public_telemetry(connection):
+    """Expose the same freshness rules on HTTP and the live stream."""
+    if not connection or not connection.connected:
+        return {"error": "Not connected to flight controller", "connected": False}
+    snapshot = connection.get_telemetry()
+    health = connection.telemetry_health()
+    now = time.monotonic()
+    position, battery = connection.position_received_at, connection.battery_received_at
+    def fresh(stamp):
+        return health['telemetry_fresh'] and stamp is not None and 0 <= now - stamp <= TELEMETRY_MAX_AGE_SEC
+
+    snapshot.update(connected=True, telemetry_fresh=health['telemetry_fresh'],
+                    position_fresh=fresh(position), battery_fresh=fresh(battery))
+    # Preserve the last position for diagnostics, with an explicit validity flag.
+    if not snapshot['battery_fresh']:
+        snapshot['battery_percentage'] = None
+    stamps = [position, battery, connection._last_heartbeat_receipt]
+    snapshot['battery_position_age_seconds'] = (
+        now - min(stamps) if all(t is not None and t <= now for t in stamps) else None
+    )
+    return snapshot
+
+
 @app.get("/api/telemetry")
 async def get_telemetry():
-    """
-    Get current telemetry data
-    """
-    global mavlink_conn
-    
-    if not mavlink_conn or not mavlink_conn.connected:
-        return {
-            "error": "Not connected to flight controller",
-            "connected": False
-        }
-    
-    data = mavlink_conn.get_telemetry()
-    stamps = (mavlink_conn.position_received_at, mavlink_conn.battery_received_at)
-    data['battery_position_age_seconds'] = time.monotonic() - min(stamps) if all(t is not None for t in stamps) else None
-    return data
+    return _public_telemetry(mavlink_conn)
+
 
 @app.websocket("/ws/telemetry")
 async def telemetry_websocket(websocket: WebSocket):
@@ -1172,16 +1182,7 @@ async def telemetry_websocket(websocket: WebSocket):
     
     try:
         while True:
-            connection = mavlink_conn
-            if connection and connection.connected:
-                await websocket.send_json(connection.get_telemetry())
-            else:
-                # Not connected
-                await websocket.send_json({
-                    "connected": False,
-                    "error": "Not connected to flight controller"
-                })
-            
+            await websocket.send_json(_public_telemetry(mavlink_conn))
             await asyncio.sleep(0.25)  # 4 Hz update rate
             
     except WebSocketDisconnect:

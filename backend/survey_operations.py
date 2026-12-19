@@ -7,6 +7,7 @@ import math
 from typing import Literal
 
 from pydantic import BaseModel, Field, ConfigDict
+from shapely import prepare
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 from shapely.affinity import rotate
@@ -45,8 +46,20 @@ class SurveyRequest(BaseModel):
 class InsideRoutes:
     def __init__(self, polygon):
         self.polygon = polygon.buffer(.001)
+        prepare(self.polygon)
         self.vertices = list(polygon.exterior.coords)[:-1]
+        self.vertex_set = set(self.vertices)
+        self.visibility = {}
         self.cache = {}
+
+    def _visible(self, a, b):
+        # Reuse visibility tests between fixed vertices across all headings.
+        if a not in self.vertex_set or b not in self.vertex_set:
+            return self.polygon.covers(LineString([a, b]))
+        key = (a, b) if a < b else (b, a)
+        if key not in self.visibility:
+            self.visibility[key] = self.polygon.covers(LineString([a, b]))
+        return self.visibility[key]
 
     def route(self, start, end):
         start, end = tuple(start), tuple(end)
@@ -71,7 +84,7 @@ class InsideRoutes:
                     break
                 for j,p in enumerate(points):
                     trial = distance + math.dist(points[i],p)
-                    if trial < costs[j] and self.polygon.covers(LineString([points[i],p])):
+                    if trial < costs[j] and self._visible(points[i], p):
                         costs[j] = trial
                         previous[j] = i
                         heapq.heappush(queue,(trial,j))
@@ -183,6 +196,8 @@ def plan_survey(request: SurveyRequest):
     overhead = request.altitude_m / 2 + request.altitude_m + 30
     routing = InsideRoutes(flight_envelope)
     solutions = []
+    feasible_variants = 0
+    best_coverage = 0.0
     headings = set(range(0, 180, 10))
     # Include the actual edges of a simplified outline and the minimum-area rectangle.
     edges = [
@@ -195,6 +210,8 @@ def plan_survey(request: SurveyRequest):
                 headings.add(round(math.degrees(math.atan2(b[1]-a[1], b[0]-a[0])) % 180, 1) % 180)
 
     for heading in sorted(headings):
+        # Endpoints repeat within the four variants of a heading, rarely across headings.
+        routing.cache.clear()
         angle = math.radians(heading)
         rotated = [_rotate_point(p, -angle) for p in flight_outline]
         low, high = min(p[1] for p in rotated), max(p[1] for p in rotated)
@@ -227,10 +244,19 @@ def plan_survey(request: SurveyRequest):
                                          request.turnaround_seconds, request.swap_minutes * 60)
                 if result:
                     score, sorties = result
-                    solutions.append((score, heading, sorties, coverage))
+                    feasible_variants += 1
+                    # Keep only contenders and the best variant for each heading.
+                    if coverage > best_coverage:
+                        best_coverage = coverage
+                        solutions = [s for s in solutions if s[3] >= best_coverage - .005]
+                    if coverage >= best_coverage - .005:
+                        if solutions and solutions[-1][1] == heading:
+                            if solutions[-1][0] <= score:
+                                continue
+                            solutions.pop()
+                        solutions.append((score, heading, sorties, coverage))
     if not solutions:
         raise ValueError('Battery budget cannot cover and return from this farm. Move home, reduce the area or revise measured endurance.')
-    best_coverage = max(s[3] for s in solutions)
     # A shorter route must not win by omitting a significant part of the field.
     score, heading, sorties, coverage = min(
         (s for s in solutions if s[3] >= best_coverage - .005),
@@ -242,7 +268,7 @@ def plan_survey(request: SurveyRequest):
                 line_spacing_m=round(spacing,2),trigger_distance_m=round(trigger,2),sorties=result,
                 total_minutes=round(score/60,1),inputs=request.model_dump(),
                 estimated_image_coverage_percent=round(coverage*100, 2),
-                candidate_headings=len(headings), feasible_route_variants=len(solutions),
+                candidate_headings=len(headings), feasible_route_variants=feasible_variants,
                 assumptions=[f'{request.boundary_clearance_m:g} m planned horizontal boundary clearance.',
                              'Level terrain, verified clear flight volume and measured endurance at survey payload.',
                              'Estimated coverage uses the camera footprint on flat terrain; check imagery and terrain separately.',

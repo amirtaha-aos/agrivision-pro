@@ -19,7 +19,9 @@ import os
 from datetime import datetime
 from pathlib import Path
 import threading
-import queue
+import math
+import time
+from functools import wraps
 from io import BytesIO
 from monitoring_api import MAX_IMAGE, MAX_VIDEO, decode_upload_bytes, make_monitoring_router
 from vision_core import (
@@ -47,8 +49,24 @@ def _image_to_base64(frame: np.ndarray, quality: int = 88) -> str:
     return encode_image_to_base64(frame, quality=quality)
 
 
-async def _read_upload_image(file: UploadFile) -> np.ndarray:
-    return decode_upload_bytes(await file.read(MAX_IMAGE + 1))
+_upload_slots = threading.BoundedSemaphore(2)
+
+
+def _bounded_upload(handler):
+    """FastAPI dispatches these synchronous handlers to its worker pool."""
+    @wraps(handler)
+    def run(*args, **kwargs):
+        if not _upload_slots.acquire(blocking=False):
+            raise HTTPException(429, 'Image processor is busy. Retry shortly.')
+        try:
+            return handler(*args, **kwargs)
+        finally:
+            _upload_slots.release()
+    return run
+
+
+def _read_upload_image(file: UploadFile) -> np.ndarray:
+    return decode_upload_bytes(file.file.read(MAX_IMAGE + 1))
 
 
 # =====================================================================
@@ -61,6 +79,7 @@ class YOLOAnalyzer:
     """
     
     def __init__(self, model_path='models/crop_health.pt'):
+        self._inference_lock = threading.Lock()
         self.model_path = model_path
         self.model = None
         self.enabled = False
@@ -119,6 +138,11 @@ class YOLOAnalyzer:
             self.fallback_strategy = 'stress_region_proposals'
     
     def detect(self, frame, confidence=0.45):
+        # The predictor and the statistics drawn on its output are shared.
+        with self._inference_lock:
+            return self._detect(frame, confidence)
+
+    def _detect(self, frame, confidence):
         """
         Run YOLO detection on frame
         
@@ -1473,12 +1497,11 @@ class ImageProcessor:
         self.camera = None
         self.camera_source = None
         self.static_frame = None
-        self.camera_lock = threading.Lock()
+        self.camera_lock = threading.RLock()
+        self._preview_lock = threading.Lock()
+        self._generation = 0
         self.processing = False
-        self.frame_queue = queue.Queue(maxsize=10)
-        self.last_raw_frame = None
-        self.last_processed_frame = None
-        self.last_results = None
+        self._preview = None
         self.last_frame_timestamp = None
 
     def normalize_source(self, source):
@@ -1497,7 +1520,10 @@ class ImageProcessor:
         """Set processing mode"""
         if mode not in ['yolo', 'cv', 'both']:
             raise ValueError("Mode must be 'yolo', 'cv', or 'both'")
-        self.mode = mode
+        with self.camera_lock:
+            self.mode = mode
+            self._generation += 1
+            self._preview = None
         print(f"Processing mode set to: {mode.upper()}")
     
     def process_frame(self, frame, *, mode=None):
@@ -1682,6 +1708,10 @@ class ImageProcessor:
         }
     
     def start_camera(self, source=0):
+        with self.camera_lock:
+            return self._start_camera(source)
+
+    def _start_camera(self, source):
         """Start camera capture"""
         normalized_source = self.normalize_source(source)
         source_path = Path(str(normalized_source)) if isinstance(normalized_source, str) else None
@@ -1692,94 +1722,96 @@ class ImageProcessor:
         if source_path and source_path.exists() and source_path.suffix.lower() in image_suffixes:
             frame = cv2.imread(str(source_path))
             if frame is None:
-                raise Exception(f"Cannot load static image source: {normalized_source}")
+                raise RuntimeError("Cannot load the selected camera image")
             self.static_frame = frame
             self.camera = None
             self.camera_source = normalized_source
             self.processing = True
-            print(f"✓ Static image source loaded: {normalized_source}")
+            print("✓ Static image source loaded")
             return
 
-        with self.camera_lock:
-            self.camera = cv2.VideoCapture(normalized_source)
-            if not self.camera.isOpened():
-                self.camera = None
-                raise Exception(f"Cannot open camera source: {normalized_source}")
+        self.camera = cv2.VideoCapture(normalized_source)
+        if not self.camera.isOpened():
+            self.camera.release()
+            self.camera = None
+            raise RuntimeError("Cannot open the selected camera source")
 
         self.static_frame = None
         self.camera_source = normalized_source
         self.processing = True
-        print(f"✓ Camera started: {normalized_source}")
+        print("✓ Camera started")
     
     def stop_camera(self):
-        """Stop camera capture"""
-        self.processing = False
         with self.camera_lock:
-            if self.camera:
-                self.camera.release()
-            self.camera = None
+            self._generation += 1
+            self._stop_camera()
+
+    def _stop_camera(self):
+        self.processing = False
+        if self.camera is not None:
+            self.camera.release()
+        self.camera = None
         self.camera_source = None
         self.static_frame = None
-        self.last_raw_frame = None
-        self.last_processed_frame = None
-        self.last_results = None
+        self._preview = None
         self.last_frame_timestamp = None
         print("✓ Camera stopped")
 
     def _read_source_frame(self):
-        """Read one frame safely from either a live stream or a static image source."""
-        if self.static_frame is not None:
-            return self.static_frame.copy()
-
-        if not self.camera or not self.processing:
-            return None
-
         with self.camera_lock:
-            ret, frame = self.camera.read()
+            if not self.processing:
+                return None
+            if self.static_frame is not None:
+                return self.static_frame.copy()
+            if self.camera is None:
+                return None
+            ok, frame = self.camera.read()
+            return frame if ok else None
 
-        if not ret:
-            return None
-        return frame
+    def _capture(self, *, annotated, preview):
+        with self.camera_lock:
+            if not self.processing:
+                return None, None, None, None
+            mode, generation = self.mode, self._generation
+            if preview and self._preview is not None:
+                completed, image, analysis, stamp = self._preview
+                if time.monotonic() - completed < .05:
+                    return image, analysis, stamp, mode
+            frame = self._read_source_frame()
+            if frame is None:
+                return None, None, None, None
+            stamp = datetime.now().isoformat()
+
+        processed, results = self.process_frame(frame, mode=mode)
+        with self.camera_lock:
+            if generation != self._generation:
+                return None, None, None, None
+            self.last_frame_timestamp = stamp
+            if preview:
+                self._preview = time.monotonic(), processed, results, stamp
+            return processed if annotated else frame, results, stamp, mode
+
+    def preview(self):
+        # The MJPEG viewer and analysis socket can share the latest processed frame.
+        with self._preview_lock:
+            return self._capture(annotated=True, preview=True)
 
     def get_frame(self):
-        """Get processed frame"""
-        if not self.processing:
-            return None, None
+        return self.preview()[:2]
 
-        frame = self._read_source_frame()
-        if frame is None:
-            return None, None
-
-        processed_frame, results = self.process_frame(frame)
-        self.last_raw_frame = frame.copy()
-        self.last_processed_frame = processed_frame.copy()
-        self.last_results = results
-        self.last_frame_timestamp = datetime.now().isoformat()
-
-        return processed_frame, results
-
-    def capture_snapshot(self, annotated: bool = False):
-        """Capture one fresh frame for mission ingestion or operator snapshots."""
-        if not self.processing:
-            raise RuntimeError("Camera is not running")
-
-        frame = self._read_source_frame()
-        if frame is None:
-            raise RuntimeError("Failed to read a frame from the camera")
-
-        processed_frame, results = self.process_frame(frame)
-        self.last_raw_frame = frame.copy()
-        self.last_processed_frame = processed_frame.copy()
-        self.last_results = results
-        self.last_frame_timestamp = datetime.now().isoformat()
-
-        return (processed_frame if annotated else frame), results
+    def capture_snapshot(self, annotated=False, *, metadata=False):
+        # Operator snapshots always acquire a fresh frame, even during preview.
+        capture = self._capture(annotated=annotated, preview=False)
+        if capture[0] is None:
+            raise RuntimeError("No current camera frame available")
+        return capture if metadata else capture[:2]
 
     def get_camera_status(self):
         """Expose current camera state for the dashboard."""
         return {
             "processing": self.processing,
-            "source": self.camera_source,
+            # Stream URLs can contain credentials. Only device numbers are public.
+            "source": self.camera_source if isinstance(self.camera_source, int) else None,
             "source_kind": "static_image" if self.static_frame is not None else "stream",
             "mode": self.mode,
             "last_frame_timestamp": self.last_frame_timestamp
@@ -1850,17 +1882,21 @@ async def get_processing_mode():
     """Get current processing mode"""
     return {"mode": processor.mode}
 
+class CameraInput(BaseModel):
+    source: str
+
+
 @app.post("/api/camera/start")
-async def start_camera(source: str = "0"):
-    """Start camera"""
+def start_camera(source: str = "0", camera: Optional[CameraInput] = None):
+    """Use a JSON body for stream URLs. Keep the query argument for older clients."""
     try:
-        processor.start_camera(source)
+        processor.start_camera(camera.source if camera is not None else source)
         return {"status": "success", "message": "Camera started"}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    except Exception as exc:
+        raise HTTPException(400, "Could not open the camera. Check the source and device permissions.") from exc
 
 @app.post("/api/camera/stop")
-async def stop_camera():
+def stop_camera():
     """Stop camera"""
     try:
         processor.stop_camera()
@@ -1874,10 +1910,10 @@ async def get_camera_status():
     return processor.get_camera_status()
 
 @app.get("/api/camera/frame")
-async def get_camera_frame(annotated: bool = False):
+def get_camera_frame(annotated: bool = False):
     """Capture a single frame for mission logging or operator review."""
     try:
-        frame, results = processor.capture_snapshot(annotated=annotated)
+        frame, results, stamp, mode = processor.capture_snapshot(annotated=annotated, metadata=True)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -1888,8 +1924,8 @@ async def get_camera_frame(annotated: bool = False):
         raise HTTPException(status_code=500, detail="Failed to encode captured frame")
 
     headers = {
-        "X-Capture-Timestamp": processor.last_frame_timestamp or datetime.now().isoformat(),
-        "X-Processing-Mode": processor.mode
+        "X-Capture-Timestamp": stamp,
+        "X-Processing-Mode": mode
     }
 
     if isinstance(results, dict):
@@ -1919,16 +1955,20 @@ async def video_stream():
     """Stream processed video"""
     def generate():
         while processor.processing:
+            started = time.monotonic()
             annotated_frame, results = processor.get_frame()
             if annotated_frame is None:
                 break
             
             # Encode to JPEG
             ret, buffer = cv2.imencode('.jpg', annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            if not ret:
+                break
             frame_bytes = buffer.tobytes()
             
             yield (b'--frame\r\n'
                    b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+            time.sleep(max(0, .05 - (time.monotonic() - started)))
     
     return StreamingResponse(generate(), media_type="multipart/x-mixed-replace; boundary=frame")
 
@@ -1939,23 +1979,18 @@ async def analysis_websocket(websocket: WebSocket):
     print("✓ Analysis WebSocket connected")
     
     try:
-        while True:
-            if processor.processing:
-                annotated_frame, results = processor.get_frame()
-                
-                if annotated_frame is not None:
-                    # Send results as JSON
-                    await websocket.send_json({
-                        'mode': processor.mode,
-                        'results': results,
-                        'yolo_stats': processor.yolo.get_stats() if processor.mode in ['yolo', 'both'] else None,
-                        'timestamp': datetime.now().isoformat()
-                    })
-            
-            await asyncio.sleep(0.5)  # 2 Hz
-            
-    except WebSocketDisconnect:
-        print("✓ Analysis WebSocket disconnected")
+        while processor.processing:
+            frame, results, stamp, mode = await asyncio.to_thread(processor.preview)
+            if frame is not None:
+                await websocket.send_json({
+                    'mode': mode, 'results': results, 'timestamp': stamp,
+                    'yolo_stats': processor.yolo.get_stats() if mode in ('yolo', 'both') else None,
+                })
+            await asyncio.sleep(.5)
+        await websocket.close()
+    except (WebSocketDisconnect, OSError):
+        return
+
 
 @app.get("/api/stats/yolo")
 async def get_yolo_stats():
@@ -1970,7 +2005,8 @@ async def reset_stats():
 
 
 @app.post("/api/analyze/image")
-async def analyze_uploaded_image(
+@_bounded_upload
+def analyze_uploaded_image(
     file: UploadFile = File(...),
     mode: Literal["yolo", "cv", "both"] = Query("both"),
     crop_type: Literal["apple", "soybean"] = Query("apple"),
@@ -1979,7 +2015,7 @@ async def analyze_uploaded_image(
     """Analyze a still image with the unified plant-vision pipeline."""
     if crop_type == "soybean":
         raise HTTPException(422, "Soybean requires /api/monitoring/image with crop=soybean. Legacy orchard scores are not applicable to soybean.")
-    frame = await _read_upload_image(file)
+    frame = _read_upload_image(file)
     annotated, results = processor.process_frame(frame, mode=mode)
     aerial_annotated, aerial_results = _aerial_profile_result(frame, profile=aerial_profile)
     if aerial_annotated is not None:
@@ -2002,7 +2038,8 @@ async def analyze_uploaded_image(
 
 
 @app.post("/api/analyze/video")
-async def analyze_uploaded_video(
+@_bounded_upload
+def analyze_uploaded_video(
     file: UploadFile = File(...),
     mode: Literal["yolo", "cv", "both"] = Query("both"),
     sample_every: int = Query(15, ge=1, le=180),
@@ -2023,7 +2060,7 @@ async def analyze_uploaded_video(
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             temp_path = tmp.name
             size = 0
-            while chunk := await file.read(1024 * 1024):
+            while chunk := file.file.read(1024 * 1024):
                 size += len(chunk)
                 if size > MAX_VIDEO:
                     raise HTTPException(413, 'Video exceeds 512 MiB')
@@ -2033,17 +2070,26 @@ async def analyze_uploaded_video(
         if not cap.isOpened():
             raise HTTPException(status_code=400, detail="Uploaded file is not a readable video")
 
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        total_source_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-
-        frame_index = 0
-        sampled = 0
-        while sampled < max_frames:
-            ok, frame = cap.read()
-            if not ok:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
+        count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        if not math.isfinite(fps) or fps <= 0 or not math.isfinite(count) or count < 1:
+            raise HTTPException(400, 'Video needs a valid frame count and frame rate')
+        total_source_frames = int(count)
+        if cap.get(cv2.CAP_PROP_FRAME_WIDTH) * cap.get(cv2.CAP_PROP_FRAME_HEIGHT) > 9_000_000:
+            raise HTTPException(413, 'Video exceeds 9 megapixels')
+        started = time.monotonic()
+        for frame_index in range(max_frames * sample_every):
+            if time.monotonic() - started > 90:
+                raise HTTPException(408, 'Video analysis exceeded 90 seconds. Use a shorter clip.')
+            # Decode dependent frames, but only convert requested ones to BGR.
+            if not cap.grab():
                 break
-
             if frame_index % sample_every == 0:
+                ok, frame = cap.retrieve()
+                if not ok or frame is None:
+                    raise HTTPException(400, 'Video frame could not be decoded')
+                if frame.shape[0] * frame.shape[1] > 9_000_000:
+                    raise HTTPException(413, 'Decoded video frame exceeds 9 megapixels')
                 annotated, results = processor.process_frame(frame, mode=mode)
                 aerial_annotated, aerial_results = _aerial_profile_result(frame, profile=aerial_profile)
                 if aerial_annotated is not None:
@@ -2068,9 +2114,8 @@ async def analyze_uploaded_video(
                         **summary,
                         "visualization": _image_to_base64(annotated, quality=78)
                     })
-                sampled += 1
-
-            frame_index += 1
+                if len(frame_summaries) >= max_frames:
+                    break
 
     finally:
         if cap is not None:
@@ -2136,9 +2181,10 @@ def _load_aerial_sample_frame(spec: Dict) -> np.ndarray:
 
 
 @app.post("/api/aerial/analyze")
-async def analyze_aerial_image(file: UploadFile = File(...)):
+@_bounded_upload
+def analyze_aerial_image(file: UploadFile = File(...)):
     """Locate visible canopy candidates in an uploaded aerial or wide orchard image."""
-    frame = await _read_upload_image(file)
+    frame = _read_upload_image(file)
     annotated, results = _aerial_profile_result(frame, profile="on")
     return {
         "status": "success",
@@ -2164,7 +2210,7 @@ async def get_aerial_model_info():
 
 
 @app.get("/api/aerial/test-samples")
-async def get_aerial_test_samples():
+def get_aerial_test_samples():
     """Return real multi-tree aerial/wide orchard images."""
     specs = _aerial_sample_specs()
     if not specs:
@@ -2185,6 +2231,10 @@ async def get_aerial_test_samples():
 
 @app.get("/api/aerial/test-samples/run")
 async def run_aerial_test_samples():
+    return await asyncio.to_thread(_aerial_test_results)
+
+
+def _aerial_test_results():
     """Run canopy candidate detection on real aerial or wide orchard samples."""
     specs = _aerial_sample_specs()
     if not specs:
@@ -2244,7 +2294,7 @@ def _load_real_sample_frame(spec: Dict) -> np.ndarray:
 
 
 @app.get("/api/test-samples")
-async def get_test_samples():
+def get_test_samples():
     """Return real PlantVillage samples for dashboard-visible testing."""
     samples = []
     real_specs = _real_test_sample_specs()
@@ -2269,7 +2319,8 @@ async def get_test_samples():
 
 
 @app.get("/api/test-samples/run")
-async def run_test_samples(mode: Literal["yolo", "cv", "both"] = "both"):
+@_bounded_upload
+def run_test_samples(mode: Literal["yolo", "cv", "both"] = "both"):
     """Run the unified processor against all real PlantVillage test photos."""
     results = []
     real_specs = _real_test_sample_specs()

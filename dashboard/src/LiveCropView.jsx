@@ -11,12 +11,6 @@ const labels = {
   green_region: ['Green leaf cluster', 'خوشهٔ برگ سبز', '#54e8a7'],
   soy_seedling: ['Seedling candidate', 'نشای احتمالی', '#54e8a7'],
 };
-const initialParams = new URLSearchParams(window.location.search);
-const initialSample = initialParams.get('sample') || 'apple-canada-okanagan';
-const requestedDetector = initialParams.get('model');
-const initialDetector = ['orchard', 'orchard-v2'].includes(requestedDetector) ? requestedDetector : 'legacy';
-const initialSoyDetector = requestedDetector === 'legacy' ? 'legacy' : 'soy-seedlings';
-
 function sampleTarget(id) {
   if (id === 'soybean-seedling-plot') return 'seedling';
   return ['apple-orchard-rows', 'soybean-growing-field'].includes(id) ? 'plant' : 'crop';
@@ -41,11 +35,43 @@ function waitForMedia(video, name, signal, action) {
   });
 }
 
+export function unpackMessage(data) {
+  // Older servers send JSON with an inline base64 JPEG.
+  if (typeof data === 'string') return JSON.parse(data);
+  const bytes = new Uint8Array(data);
+  if (bytes.length < 8) throw new Error('Incomplete inspection frame.');
+  const offset = 4 + new DataView(data).getUint32(0);
+  if (offset > bytes.length - 4 || bytes[offset] !== 255 || bytes[offset + 1] !== 216) {
+    throw new Error('Invalid inspection image.');
+  }
+  const header = JSON.parse(new TextDecoder().decode(bytes.subarray(4, offset)));
+  if (header.type !== 'frame') throw new Error('Invalid inspection metadata.');
+  return {...header, image: new Blob([bytes.subarray(offset)], {type:'image/jpeg'})};
+}
+
+function InspectionImage({image, poster, alt}) {
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!image || typeof image === 'string') return;
+    const url = URL.createObjectURL(image);
+    ref.current.src = url;
+    return () => URL.revokeObjectURL(url);
+  }, [image]);
+  const src = typeof image === 'string' ? 'data:image/jpeg;base64,' + image : image ? undefined : poster;
+  return <img ref={ref} className="w-full block" alt={alt} src={src} />;
+}
+
 export default function LiveCropView({ language = 'en', darkMode }) {
+  const [initialParams] = useState(() => new URLSearchParams(window.location.search));
+  const initialSample = initialParams.get('sample') || 'apple-canada-okanagan';
+  const requestedDetector = initialParams.get('model');
+  const initialDetector = ['orchard', 'orchard-v2'].includes(requestedDetector) ? requestedDetector : 'legacy';
+  const initialSoyDetector = requestedDetector === 'legacy' ? 'legacy' : 'soy-seedlings';
   const fa = language === 'fa';
   const t = (en, persian) => fa ? persian : en;
   const [verifiedAerial, setVerifiedAerial] = useState(false);
   const [samples, setSamples] = useState([]);
+  const [installed, setInstalled] = useState({});
   const [source, setSource] = useState('sample');
   const [sample, setSample] = useState(initialSample);
   const [crop, setCrop] = useState('apple');
@@ -70,6 +96,9 @@ export default function LiveCropView({ language = 'en', darkMode }) {
   const plantView = !harvest && ['apple', 'soybean'].includes(currentCrop) && (target === 'plant' || seedlingView);
   const tree = plantView && currentCrop === 'apple';
   const busy = phase === 'connecting' || phase === 'playing';
+  const activeDetector = seedlingView ? soyDetector : currentCrop === 'apple' && !plantView ? detector : null;
+  const canStart = installed[activeDetector] !== false &&
+    (source === 'sample' ? sampleData?.available : source === 'file' ? !!file : true);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -78,26 +107,45 @@ export default function LiveCropView({ language = 'en', darkMode }) {
       .then(data => {
         if (ac.signal.aborted) return;
         setSamples(data.samples);
-        const first = data.samples.find(s => s.id === initialSample && s.available) || data.samples.find(s => s.available);
+        const models = data.installed_detectors || {};
+        setInstalled(models);
+        if (!allowSampleAutoplay.current) return;
+        const apple = !requestedDetector && models['orchard-v2'] ? 'orchard-v2' : initialDetector;
+        const soy = !requestedDetector && models['soy-seedlings'] === false ? 'legacy' : initialSoyDetector;
+        setDetector(apple);
+        setSoyDetector(soy);
+        const first = data.samples.find(s => s.id === initialSample && s.available)
+          || (!initialParams.has('sample') && data.samples.find(s => s.available));
+        if (!first) {
+          setError('Requested sample unavailable. Choose an installed sample or your own recording.');
+          return;
+        }
+        const view = sampleTarget(first.id);
+        setSample(first.id); setTarget(view);
         // Opening a gallery link starts that recording. Live hardware always requires an explicit start.
-        if (allowSampleAutoplay.current && first && new URLSearchParams(window.location.search).get('view') === 'live') {
-          const view = sampleTarget(first.id);
-          setSample(first.id); setTarget(view); setPhase('connecting');
+        if (initialParams.get('view') === 'live' && initialParams.has('sample')) {
+          if ((view === 'seedling' && models[soy] === false) ||
+              (first.crop === 'apple' && view === 'crop' && models[apple] === false)) {
+            setError('Requested model is not installed. Choose an available model.');
+            return;
+          }
+          setPhase('connecting');
           setJob({ source: 'sample', sample: first.id, crop: first.crop, view,
-            detector: view === 'seedling' ? initialSoyDetector : initialDetector });
+            detector: view === 'seedling' ? soy : apple });
         }
       }).catch(e => { if (!ac.signal.aborted) setError(e.message); });
     return () => ac.abort();
-  }, []);
+  }, [initialParams, initialSample, requestedDetector, initialDetector, initialSoyDetector]);
 
   useEffect(() => {
     if (!job) return undefined;
-    let socket, timer, localUrl, lastSent, stamp = 0;
+    let socket, timer, timeout, localUrl, lastSent, stamp = 0, finished = false;
     const reader = video.current;
     const ac = new AbortController();
     const active = () => !ac.signal.aborted;
     const fail = (reason) => {
-      if (!active()) return;
+      if (!active() || finished) return;
+      finished = true;
       setError(reason); setPhase('error'); setJob(null);
     };
     const prepare = async () => {
@@ -113,13 +161,20 @@ export default function LiveCropView({ language = 'en', darkMode }) {
       const endpoint = new URL('/ws/crop-live', API_CONFIG.IMAGE_API);
       endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
       socket = new WebSocket(endpoint.href);
-      socket.onopen = () => { if (active()) socket.send(JSON.stringify({source:job.source, sample:job.sample, crop:job.crop, view:job.view || 'crop', detail:!!job.detail, detector:job.detector, aerial_confirmed:job.verifiedAerial})); };
+      socket.binaryType = 'arraybuffer';
+      const expectReply = () => {
+        clearTimeout(timeout);
+        timeout = setTimeout(() => fail('Image processor timed out. Start inspection again.'), 45000);
+      };
+      expectReply();
+      socket.onopen = () => { if (active()) socket.send(JSON.stringify({transport:'jpeg-v1',source:job.source, sample:job.sample, crop:job.crop, view:job.view || 'crop', detail:!!job.detail, detector:job.detector, aerial_confirmed:job.verifiedAerial})); };
       const requestFrame = async () => {
         if (!active() || socket.readyState !== WebSocket.OPEN) return;
         try {
+          expectReply();
           lastSent = performance.now();
           if (job.source !== 'file') { socket.send('next'); return; }
-          if (stamp >= reader.duration) { setPhase('ended'); setJob(null); return; }
+          if (stamp >= reader.duration) { finished = true; setPhase('ended'); setJob(null); return; }
           if (stamp > 0) await waitForMedia(reader, 'seeked', ac.signal, () => { reader.currentTime = stamp; });
           canvas.getContext('2d').drawImage(reader,0,0,canvas.width,canvas.height);
           const blob = await new Promise(resolve => canvas.toBlob(resolve,'image/jpeg',.88));
@@ -130,10 +185,11 @@ export default function LiveCropView({ language = 'en', darkMode }) {
       socket.onmessage = e => {
         if (!active()) return;
         try {
-          const data = JSON.parse(e.data);
+          clearTimeout(timeout);
+          const data = unpackMessage(e.data);
           if (data.type === 'ready') { requestFrame(); return; }
           if (data.type === 'error') { fail(data.message); return; }
-          if (data.type === 'end') { setPhase('ended'); setJob(null); return; }
+          if (data.type === 'end') { finished = true; setPhase('ended'); setJob(null); return; }
           if (data.type !== 'frame') throw new Error('Unexpected live response');
           setFrame({...data, seconds:data.seconds ?? stamp}); setPhase('playing');
           stamp += 1/6;
@@ -141,11 +197,11 @@ export default function LiveCropView({ language = 'en', darkMode }) {
         } catch (err) { fail(err.message); }
       };
       socket.onerror = () => fail('Connection to the image processor failed.');
-      socket.onclose = () => { if (active()) setPhase(p => p === 'ended' || p === 'error' ? p : 'stopped'); };
+      socket.onclose = () => { if (!finished) fail('Live connection ended. Start inspection again to reset tracking.'); };
     };
     prepare().catch(e => fail(e.message));
     return () => {
-      ac.abort(); clearTimeout(timer);
+      ac.abort(); clearTimeout(timer); clearTimeout(timeout);
       if (socket) { socket.onclose = null; socket.onerror = null; socket.onmessage = null; socket.close(); }
       if (localUrl) { reader.removeAttribute('src'); reader.load(); URL.revokeObjectURL(localUrl); }
     };
@@ -203,14 +259,14 @@ export default function LiveCropView({ language = 'en', darkMode }) {
           </select></label>}
         {seedlingView && <label className="grid text-sm gap-1">{t('Soybean model','مدل سویا')}
           <select className={control} value={soyDetector} onChange={e=>{reset();setSoyDetector(e.target.value);}}>
-            <option value="soy-seedlings">{t('AgriVision · soybean seedlings','اگری‌ویژن · تشخیص نشای سویا')}</option>
+            <option value="soy-seedlings" disabled={installed['soy-seedlings'] === false}>{t('AgriVision · soybean seedlings','اگری‌ویژن · تشخیص نشای سویا')}</option>
             <option value="legacy">{t('Previous foliage method','روش قبلی پوشش گیاهی')}</option>
           </select></label>}
         {currentCrop === 'apple' && !plantView && <label className="grid text-sm gap-1">{t('Apple model','مدل سیب')}
           <select className={control} value={detector} onChange={e=>{reset();setDetector(e.target.value);}}>
             <option value="legacy">{t('Previous detector','مدل قبلی')}</option>
-            <option value="orchard">{t('AgriVision v1 · orchard detector','اگری‌ویژن نسخهٔ اول')}</option>
-            <option value="orchard-v2">{t('AgriVision v2 · motion tracking','اگری‌ویژن نسخهٔ دوم · رهگیری حرکت')}</option>
+            <option value="orchard" disabled={installed['orchard'] === false}>{t('AgriVision v1 · orchard detector','اگری‌ویژن نسخهٔ اول')}</option>
+            <option value="orchard-v2" disabled={installed['orchard-v2'] === false}>{t('AgriVision v2 · motion tracking','اگری‌ویژن نسخهٔ دوم · رهگیری حرکت')}</option>
           </select></label>}
         {currentCrop === 'apple' && !plantView && <label className="grid text-sm gap-1">{t('Apple detection','تشخیص سیب')}
           <select className={control} value={detail?'detail':'fast'} onChange={e=>{reset();setDetail(e.target.value==='detail');}}>
@@ -224,14 +280,16 @@ export default function LiveCropView({ language = 'en', darkMode }) {
             : t('Confirm vertical soybean UAV view','تأیید نمای عمودی پهپاد از سویا')}
         </label>}
         {busy ? <button className="rounded-lg px-5 py-2 bg-emerald-950 text-emerald-50" onClick={()=>{setJob(null);setPhase('stopped');}}>{t('Stop','توقف')}</button>
-          : <button disabled={source === 'sample' ? !sampleData?.available : source === 'file' && !file} className="rounded-lg px-5 py-2 bg-emerald-950 text-emerald-50 disabled:opacity-50" onClick={start}>{t('Start inspection','شروع پایش')}</button>}
+          : <button disabled={!canStart} className="rounded-lg px-5 py-2 bg-emerald-950 text-emerald-50 disabled:opacity-50" onClick={start}>{t('Start inspection','شروع پایش')}</button>}
       </div>
       {source === 'camera' && <p className="text-sm mb-3">{t('First connect a camera or RTSP feed in Drone Control.','ابتدا دوربین یا RTSP را در بخش کنترل پهپاد متصل کنید.')}</p>}
+      {!error && installed[activeDetector] === false &&
+        <p role="alert" className="mb-3">Selected model is not installed. Choose another available model.</p>}
       {error && <p role="alert" className="mb-3 text-red-600">{error}</p>}
       <div className="grid lg:grid-cols-[minmax(0,3fr)_minmax(220px,1fr)] gap-4">
         <div className="relative rounded-xl overflow-hidden bg-emerald-950 flex items-center justify-center min-h-[180px]">
           {frame || poster ? <div className="relative leading-none" style={{width:'100%', maxWidth:frame ? `min(100%, calc(66vh * ${frame.width/frame.height}))` : undefined}}>
-            <img className="w-full block" alt={t('Crop inspection frame','فریم پایش محصول')} src={frame ? 'data:image/jpeg;base64,'+frame.image : poster} />
+            <InspectionImage alt={t('Crop inspection frame','فریم پایش محصول')} image={frame?.image} poster={poster} />
             {showReference && frame?.reference_boxes?.map(({ id, box: [x1, y1, x2, y2] }) =>
               <span key={id} aria-hidden="true" className="pointer-events-none absolute border-2 border-dashed border-fuchsia-300"
                 style={{left:x1*100+'%', top:y1*100+'%', width:(x2-x1)*100+'%', height:(y2-y1)*100+'%'}} />

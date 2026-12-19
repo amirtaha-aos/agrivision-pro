@@ -1,4 +1,6 @@
 import asyncio
+from functools import lru_cache
+from threading import BoundedSemaphore, Lock
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -27,10 +29,28 @@ class SurveyResumeRequest(BaseModel):
     completed_sections: int = Field(ge=0, strict=True)
 
 
+# Only deterministic survey geometry is cached. Never cache telemetry or battery state.
+# Limit expensive computations and coalesce concurrent repeats of the same input.
+_plan_slots = BoundedSemaphore(2)
+_plan_locks = [Lock() for _ in range(32)]
+
+
+@lru_cache(maxsize=8)
+def _survey_json(key: str):
+    return json.dumps(plan_survey(SurveyRequest.model_validate(json.loads(key))), allow_nan=False)
+
+
+def _survey_snapshot(key: str):
+    with _plan_locks[hash(key) % len(_plan_locks)], _plan_slots:
+        data = _survey_json(key)
+    # Downstream resume and export calls must never share mutable results.
+    return json.loads(data)
+
+
 @router.post('/plan')
 async def plan(request: SurveyRequest):
     try:
-        return await asyncio.to_thread(plan_survey, request)
+        return await asyncio.to_thread(_survey_snapshot, request.model_dump_json(exclude_unset=True))
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -132,6 +152,10 @@ async def decoded_image(file, *, include_digest=False):
     content=await file.read(16*1024**2+1)
     if len(content)>16*1024**2:
         raise HTTPException(413,'Image exceeds 16 MiB')
+    return await asyncio.to_thread(_decode_image, content, include_digest)
+
+
+def _decode_image(content, include_digest):
     try:
         with Image.open(BytesIO(content)) as im:
             if im.width*im.height>24_000_000:

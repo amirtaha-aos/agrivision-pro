@@ -1,13 +1,29 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import AgriculturalDroneDashboard from './AgriculturalDroneDashboard';
-import CropHealthMonitor from './CropHealthMonitor';
+import React, { lazy, Suspense, useState, useEffect, useCallback } from 'react';
 import FarmScanner from './FarmScanner';
-import FarmAddressMap from './FarmAddressMap';
-import LiveCropView from './LiveCropView';
+import { readPreference, savePreference } from './preferences';
 import StartupWelcome from './StartupWelcome';
 import CloudSession from './CloudSession';
 import { Plane, Leaf, Map, Settings as SettingsIcon, Moon, Sun, Globe, MapPinned, ScanLine } from 'lucide-react';
 import { getTranslation } from './translations';
+
+const AgriculturalDroneDashboard = lazy(() => import('./AgriculturalDroneDashboard'));
+const CropHealthMonitor = lazy(() => import('./CropHealthMonitor'));
+const FarmAddressMap = lazy(() => import('./FarmAddressMap'));
+const LiveCropView = lazy(() => import('./LiveCropView'));
+
+class ViewBoundary extends React.Component {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return <main className="p-6" role="alert">
+      <p>This view could not load. Check the connection and reload the dashboard.</p>
+      <button className="mt-3 rounded-lg bg-emerald-950 px-4 py-2 text-white"
+        onClick={() => window.location.reload()}>Reload dashboard</button>
+    </main>;
+  }
+}
 
 const LANGUAGES = [
   { code: 'en', name: 'English', flag: '🇬🇧' },
@@ -17,28 +33,45 @@ const LANGUAGES = [
 ];
 const WELCOME_KEY = 'agrivision-welcome-seen';
 
+function currentView() {
+  const view = new URLSearchParams(window.location.search).get('view');
+  return ['drone', 'health', 'scanner', 'map', 'live'].includes(view) ? view : 'scanner';
+}
+
 function App() {
-  const [activeView, setActiveView] = useState(() => {
-    const view = new URLSearchParams(window.location.search).get('view');
-    return view === 'live' || view === 'map' ? view : 'scanner';
-  });
+  const [activeView, setActiveView] = useState(currentView);
+  useEffect(() => {
+    const onHistory = () => setActiveView(currentView());
+    window.addEventListener('popstate', onHistory);
+    return () => window.removeEventListener('popstate', onHistory);
+  }, []);
+
+  function navigate(view) {
+    if (view === activeView) return;
+    const url = new URL(window.location.href);
+    url.searchParams.set('view', view);
+    for (const key of ['sample', 'model', 'reference']) url.searchParams.delete(key);
+    window.history.pushState(null, '', url.href);
+    setActiveView(view);
+  }
+
   const [showSettings, setShowSettings] = useState(false);
   const [showWelcome, setShowWelcome] = useState(() =>
-    activeView !== 'live' && localStorage.getItem(WELCOME_KEY) !== '1');
+    activeView !== 'live' && readPreference(WELCOME_KEY) !== '1');
 
   // Load settings from localStorage or use defaults
   const [darkMode, setDarkMode] = useState(() => {
-    const saved = localStorage.getItem('darkMode');
-    return saved ? JSON.parse(saved) : false;
+    const saved = readPreference('darkMode');
+    return saved === 'true';
   });
 
-  const [languagePreference, setLanguage] = useState(() => localStorage.getItem('language'));
+  const [languagePreference, setLanguage] = useState(() => readPreference('language'));
   const language = LANGUAGES.find(option => option.code === languagePreference)?.code ?? 'en';
 
   // Save settings to localStorage
   useEffect(() => {
-    localStorage.setItem('darkMode', JSON.stringify(darkMode));
-    localStorage.setItem('language', language);
+    savePreference('darkMode', JSON.stringify(darkMode));
+    savePreference('language', language);
   }, [darkMode, language]);
 
   useEffect(() => {
@@ -52,7 +85,7 @@ function App() {
 
   const t = (key) => getTranslation(language, key);
   const finishWelcome = useCallback(() => {
-    localStorage.setItem(WELCOME_KEY, '1');
+    savePreference(WELCOME_KEY, '1');
     setShowWelcome(false);
   }, []);
 
@@ -84,7 +117,7 @@ function App() {
             {/* Navigation Tabs */}
             <div className="flex items-center gap-1 lg:gap-2 min-w-0">
               <button
-                onClick={() => setActiveView('drone')}
+                onClick={() => navigate('drone')}
                 aria-label={t('droneControl')}
                 title={t('droneControl')}
                 aria-pressed={activeView === 'drone'}
@@ -101,7 +134,7 @@ function App() {
               </button>
 
               <button
-                onClick={() => setActiveView('health')}
+                onClick={() => navigate('health')}
                 aria-label={t('cropHealth')}
                 title={t('cropHealth')}
                 aria-pressed={activeView === 'health'}
@@ -118,7 +151,7 @@ function App() {
               </button>
 
               <button
-                onClick={() => setActiveView('scanner')}
+                onClick={() => navigate('scanner')}
                 aria-label={t('farmScanner')}
                 title={t('farmScanner')}
                 aria-pressed={activeView === 'scanner'}
@@ -135,7 +168,7 @@ function App() {
               </button>
 
               <button
-                onClick={() => setActiveView('map')}
+                onClick={() => navigate('map')}
                 aria-label={t('farmAddressMapNav')}
                 title={t('farmAddressMapNav')}
                 aria-pressed={activeView === 'map'}
@@ -152,7 +185,7 @@ function App() {
               </button>
 
               {/* Settings Button */}
-              <button onClick={() => setActiveView('live')} title="Live inspection"
+              <button onClick={() => navigate('live')} title="Live inspection"
                 aria-label="Live inspection" aria-pressed={activeView === 'live'}
                 className={`flex items-center gap-2 px-3 py-2 rounded-lg font-medium ${activeView === 'live' ? 'bg-emerald-950 text-emerald-50' : darkMode ? 'bg-gray-700 text-gray-200' : 'bg-emerald-100/70 text-emerald-950'}`}>
                 <ScanLine className="w-4 h-4" /><span className="hidden lg:inline">Live inspection</span>
@@ -256,14 +289,15 @@ function App() {
         </div>
       )}
 
-      {/* Content */}
-      <div>
-        {activeView === 'live' && <LiveCropView language={language} darkMode={darkMode} />}
-        {activeView === 'drone' && <AgriculturalDroneDashboard darkMode={darkMode} language={language} t={t} />}
-        {activeView === 'health' && <CropHealthMonitor darkMode={darkMode} language={language} t={t} />}
-        {activeView === 'scanner' && <FarmScanner darkMode={darkMode} language={language} t={t} />}
-        {activeView === 'map' && <FarmAddressMap darkMode={darkMode} language={language} t={t} />}
-      </div>
+      <ViewBoundary key={activeView}>
+        <Suspense fallback={<div role="status" className="p-6">Loading view…</div>}>
+          {activeView === 'live' && <LiveCropView language={language} darkMode={darkMode} />}
+          {activeView === 'drone' && <AgriculturalDroneDashboard darkMode={darkMode} language={language} t={t} />}
+          {activeView === 'health' && <CropHealthMonitor darkMode={darkMode} language={language} t={t} />}
+          {activeView === 'scanner' && <FarmScanner darkMode={darkMode} language={language} t={t} />}
+          {activeView === 'map' && <FarmAddressMap darkMode={darkMode} language={language} t={t} />}
+        </Suspense>
+      </ViewBoundary>
     </div>
   );
 }

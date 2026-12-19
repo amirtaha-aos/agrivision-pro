@@ -1,4 +1,5 @@
 import React,{useEffect,useState} from 'react';
+import { readPreference, saveFieldEntries } from './preferences';
 import {matchesBoundary,readSavedBoundary} from './farmBoundary';
 
 export default function MapOperationTools({viewer,Cesium,language,onBoundaryChange,onWeatherPoint}) {
@@ -19,11 +20,11 @@ export default function MapOperationTools({viewer,Cesium,language,onBoundaryChan
         offset: new Cesium.HeadingPitchRange(0, -Math.PI/2, 0),
       });
     }
-    const saved=localStorage.getItem('agrivision-home');if(saved){const [lat,lon]=saved.split(',').map(Number);if(Number.isFinite(lat)&&Number.isFinite(lon))setHome({lat,lon});}
+    const saved=readPreference('agrivision-home');if(saved){const [lat,lon]=saved.split(',').map(Number);if(Number.isFinite(lat)&&Number.isFinite(lon))setHome({lat,lon});}
     let cancelled=false;
-    const planText=localStorage.getItem('agrivision-survey');
+    const planText=readPreference('agrivision-survey');
     if(planText){try{const plan=JSON.parse(planText);if(matchesBoundary(plan,boundary))plan.sorties.forEach((s,i)=>{ownedEntities.push(viewer.entities.add({name:'Sortie '+s.number,polyline:{positions:Cesium.Cartesian3.fromDegreesArray(s.points.flatMap(p=>[p.lon,p.lat])),width:3,clampToGround:true,material:Cesium.Color.fromHsl(i/Math.max(1,plan.sorties.length),.8,.55)}}));});}catch{setMessage(t('Saved plan could not be read','طرح ذخیره‌شده قابل خواندن نیست'));}}
-    const reportText=localStorage.getItem('agrivision-field-report');
+    const reportText=readPreference('agrivision-field-report');
     if (reportText) {
       try {
         const report = JSON.parse(reportText);
@@ -91,7 +92,25 @@ export default function MapOperationTools({viewer,Cesium,language,onBoundaryChan
     }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
     return () => handler.destroy();
   }, [mode, viewer, Cesium, onWeatherPoint]);
-  function save(){if(points.length<3||!home){setMessage(t('Draw at least three corners and select home','حداقل سه گوشه و یک پایگاه مشخص کن'));return;}localStorage.setItem('agrivision-boundary',points.map(p=>p.lat+','+p.lon).join('\n'));localStorage.setItem('agrivision-home',home.lat+','+home.lon);localStorage.removeItem('agrivision-survey');setRevision(i=>i+1);setMode('view');setMessage(t('Saved. Open Farm Scanner to calculate battery sorties.','ذخیره شد. برای محاسبهٔ نوبت‌های باتری به اسکن مزرعه برو.'));}
+  function save() {
+    if (points.length < 3 || !home) {
+      setMessage(t('Draw at least three corners and select home','حداقل سه گوشه و یک پایگاه مشخص کن'));
+      return;
+    }
+    try {
+      saveFieldEntries({
+        'agrivision-survey': null,
+        'agrivision-boundary': points.map(p => p.lat + ',' + p.lon).join('\n'),
+        'agrivision-home': home.lat + ',' + home.lon,
+      });
+    } catch {
+      setMessage('Farm could not be saved. Check browser storage and try again.');
+      return;
+    }
+    setRevision(i => i + 1);
+    setMode('view');
+    setMessage(t('Saved. Open Farm Scanner to calculate battery sorties.','ذخیره شد. برای محاسبهٔ نوبت‌های باتری به اسکن مزرعه برو.'));
+  }
   const btn='rounded-lg px-3 py-2 border border-emerald-500/40';
   return <section dir={fa?'rtl':'ltr'} className="mb-4 p-4 rounded-xl bg-emerald-950 text-emerald-50">
     <div className="flex flex-wrap gap-2 items-center">

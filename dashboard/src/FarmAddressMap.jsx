@@ -17,7 +17,7 @@ import MapOperationTools from './MapOperationTools';
 import MissionWeather from './MissionWeather';
 import { readSavedBoundary } from './farmBoundary';
 import { missionCenter } from './weatherForecast';
-import { API_CONFIG } from './api/config';
+import useTelemetry, { measurement } from './useTelemetry';
 
 const CESIUM_VERSION = '1.121.1';
 const CESIUM_BASE_URL = `https://cdn.jsdelivr.net/npm/cesium@${CESIUM_VERSION}/Build/Cesium/`;
@@ -108,13 +108,12 @@ const FarmAddressMap = ({ darkMode = false, language, t = (key) => key }) => {
   const [weatherTimeline, setWeatherTimeline] = useState(null);
   const [windCanvas, setWindCanvas] = useState(null);
   const [currentRegion, setCurrentRegion] = useState(null);
-  const [droneTelemetry, setDroneTelemetry] = useState(null);
+  const { sample: droneTelemetry, status: wsStatus } = useTelemetry();
   const [globeReady, setGlobeReady] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
   const [isLocating, setIsLocating] = useState(false);
   const [geoStatus, setGeoStatus] = useState('idle');
   const [locationAccuracy, setLocationAccuracy] = useState(null);
-  const [wsStatus, setWsStatus] = useState('connecting');
   const [error, setError] = useState('');
 
   const shellClass = darkMode
@@ -195,9 +194,9 @@ const FarmAddressMap = ({ darkMode = false, language, t = (key) => key }) => {
     const viewer = viewerRef.current;
     if (!Cesium || !viewer || !isValidCoordinate(telemetry.lat, telemetry.lon)) return;
 
-    const altitude = Number.isFinite(telemetry.altitude) ? Math.max(telemetry.altitude, 30) : 80;
+    const altitude = Number.isFinite(telemetry.altitude) ? telemetry.altitude : 0;
     const position = Cesium.Cartesian3.fromDegrees(telemetry.lon, telemetry.lat, altitude);
-    const label = `${t('mapDronePosition')}\n${telemetry.gps || 'GPS'} · ${altitude.toFixed(0)} m`;
+    const label = `${t('mapDronePosition')}\n${telemetry.gps || 'GPS'} · ${measurement(telemetry.altitude, 1, ' m')}`;
     const heading = Number.isFinite(telemetry.heading) ? telemetry.heading : 0;
 
     dronePathRef.current = [...dronePathRef.current, position].slice(-160);
@@ -380,94 +379,16 @@ const FarmAddressMap = ({ darkMode = false, language, t = (key) => key }) => {
   ), []);
 
   useEffect(() => {
-    let closed = false;
-    let reconnectTimer;
-    let socket;
-
-    const connect = () => {
-      if (closed) return;
-      setWsStatus('connecting');
-      socket = new WebSocket(API_CONFIG.MAVLINK_WS);
-
-      socket.onopen = () => setWsStatus('connected');
-      socket.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data);
-          if (data.connected === false || data.error) {
-            setWsStatus('offline');
-            return;
-          }
-
-          const nextTelemetry = {
-            lat: Number(data.latitude),
-            lon: Number(data.longitude),
-            altitude: Number(data.altitude_relative ?? data.altitude ?? 0),
-            heading: Number(data.heading ?? 0),
-            speed: Number(data.ground_speed ?? 0),
-            battery: Number(data.battery_percentage ?? 0),
-            satellites: Number(data.satellites ?? 0),
-            gps: data.gps_status || 'GPS',
-            mode: data.mode || 'UNKNOWN',
-            armed: Boolean(data.armed),
-            timestamp: data.timestamp || new Date().toISOString()
-          };
-
-          setDroneTelemetry(nextTelemetry);
-          updateDroneEntity(nextTelemetry);
-        } catch (err) {
-          setError(t('mapTelemetryParseFailed'));
-        }
-      };
-      socket.onerror = () => setWsStatus('offline');
-      socket.onclose = () => {
-        if (!closed) {
-          setWsStatus('offline');
-          reconnectTimer = window.setTimeout(connect, 2500);
-        }
-      };
-    };
-
-    connect();
-
-    return () => {
-      closed = true;
-      window.clearTimeout(reconnectTimer);
-      if (socket) {
-        socket.close();
-      }
-    };
-  }, [t, updateDroneEntity]);
-
-  useEffect(() => {
-    const interval = window.setInterval(async () => {
-      try {
-        const response = await fetch(`${API_CONFIG.MAVLINK_API}/api/telemetry`);
-        const data = await response.json();
-        if (!response.ok || data.connected === false || data.error) return;
-
-        const nextTelemetry = {
-          lat: Number(data.latitude),
-          lon: Number(data.longitude),
-          altitude: Number(data.altitude_relative ?? data.altitude ?? 0),
-          heading: Number(data.heading ?? 0),
-          speed: Number(data.ground_speed ?? 0),
-          battery: Number(data.battery_percentage ?? 0),
-          satellites: Number(data.satellites ?? 0),
-          gps: data.gps_status || 'GPS',
-          mode: data.mode || 'UNKNOWN',
-          armed: Boolean(data.armed),
-          timestamp: data.timestamp || new Date().toISOString()
-        };
-
-        setDroneTelemetry(nextTelemetry);
-        updateDroneEntity(nextTelemetry);
-      } catch {
-        // WebSocket is the primary path; this poll is only a backup.
-      }
-    }, 4000);
-
-    return () => window.clearInterval(interval);
-  }, [updateDroneEntity]);
+    if (!globeReady) return;
+    if (validDronePosition) {
+      updateDroneEntity(droneTelemetry);
+    } else {
+      const viewer = viewerRef.current;
+      if (droneEntityRef.current) viewer?.entities.remove(droneEntityRef.current);
+      droneEntityRef.current = null;
+      dronePathRef.current = [];
+    }
+  }, [droneTelemetry, globeReady, validDronePosition, updateDroneEntity]);
 
   const searchAddress = async (query = address) => {
     const cleanQuery = query.trim();
@@ -688,10 +609,10 @@ const FarmAddressMap = ({ darkMode = false, language, t = (key) => key }) => {
                 <div className="mt-2 space-y-1 text-sm">
                   <div>{droneTelemetry.lat.toFixed(6)}, {droneTelemetry.lon.toFixed(6)}</div>
                   <div className={mutedClass}>
-                    {t('altitude')}: {droneTelemetry.altitude.toFixed(1)} m · {t('gps_status')}: {droneTelemetry.gps}
+                    {t('altitude')}: {measurement(droneTelemetry.altitude, 1, ' m')} · {t('gps_status')}: {droneTelemetry.gps}
                   </div>
                   <div className={mutedClass}>
-                    {t('battery')}: {droneTelemetry.battery.toFixed(0)}% · {t('satellites')}: {droneTelemetry.satellites}
+                    {t('battery')}: {measurement(droneTelemetry.battery, 0, '%')} · {t('satellites')}: {droneTelemetry.satellites}
                   </div>
                 </div>
               ) : (

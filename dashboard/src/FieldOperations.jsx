@@ -1,5 +1,6 @@
 import React, {useState, useEffect} from 'react';
 import {API_CONFIG} from './api/config';
+import {readPreference, saveFieldEntries} from './preferences';
 import {parseBoundary} from './farmBoundary';
 import ScoutingReport from './ScoutingReport';
 import PilotEvidence from './PilotEvidence';
@@ -9,7 +10,7 @@ import SurveyContinuation from './SurveyContinuation';
 
 function savedSurvey() {
   try {
-    const inputs = JSON.parse(localStorage.getItem('agrivision-survey'))?.inputs;
+    const inputs = JSON.parse(readPreference('agrivision-survey'))?.inputs;
     return Array.isArray(inputs?.boundary) && inputs.home ? inputs : null;
   } catch {
     return null;
@@ -19,8 +20,9 @@ function savedSurvey() {
 export default function FieldOperations({darkMode, language}) {
   const fa=language==='fa';
   const t=(en,per)=>fa?per:en;
-  const [boundary,setBoundary]=useState(()=>localStorage.getItem('agrivision-boundary')||'');
-  const [home,setHome]=useState(()=>localStorage.getItem('agrivision-home')||'');
+  const [lastSurvey,setLastSurvey]=useState(savedSurvey);
+  const [boundary,setBoundary]=useState(()=>readPreference('agrivision-boundary')||'');
+  const [home,setHome]=useState(()=>readPreference('agrivision-home')||'');
   const [values,setValues]=useState({home_amsl_m:0,boundary_clearance_m:3,altitude_m:30,speed_mps:4,endurance_min:20,reserve_percent:30,headwind_mps:0,horizontal_fov_deg:70,vertical_fov_deg:52,side_overlap:.7,forward_overlap:.8,swap_minutes:5});
   const [fieldCatalog,setFieldCatalog]=useState(null), [testField,setTestField]=useState(null);
   const [plan,setPlan]=useState(null),[report,setReport]=useState(null),[model,setModel]=useState(null);
@@ -38,16 +40,18 @@ export default function FieldOperations({darkMode, language}) {
   const [inspection,setInspection]=useState(null),[inspectionCrop,setInspectionCrop]=useState('apple'),[inspectionView,setInspectionView]=useState('canopy');
   useEffect(()=>{const ac=new AbortController();fetch(API_CONFIG.MAVLINK_API+'/api/operations/model',{signal:ac.signal}).then(r=>r.ok?r.json():null).then(setModel).catch(()=>{});return()=>ac.abort();},[]);
   useEffect(()=>{
+    setBatteryAdvice(null);
     if (!plan || !approved) return undefined;
     const ac = new AbortController();
-    let timer;
+    let timer, expiry;
     async function check() {
+      const started = performance.now();
       try {
         const root = API_CONFIG.MAVLINK_API;
         const response = await fetch(root+'/api/telemetry',{signal:ac.signal});
         const telemetry = await response.json();
         const age = telemetry.battery_position_age_seconds;
-        if (!response.ok || age==null || telemetry.battery_percentage==null || telemetry.battery_percentage<0 || !telemetry.armed) {
+        if (!response.ok || !telemetry.telemetry_fresh || !telemetry.position_fresh || !Number.isFinite(age) || age > 3 || telemetry.battery_percentage==null || telemetry.battery_percentage<0 || !telemetry.armed) {
           if (!ac.signal.aborted) setBatteryAdvice(null);
           return;
         }
@@ -64,7 +68,11 @@ export default function FieldOperations({darkMode, language}) {
           method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:ac.signal
         });
         const data = margin.ok ? await margin.json() : null;
-        if (!ac.signal.aborted) setBatteryAdvice(data);
+        if (ac.signal.aborted) return;
+        clearTimeout(expiry);
+        const remaining = 3000 - age * 1000 - (performance.now() - started);
+        setBatteryAdvice(remaining > 0 ? data : null);
+        if (remaining > 0) expiry = setTimeout(() => setBatteryAdvice(null), remaining);
       } catch {
         if (!ac.signal.aborted) setBatteryAdvice(null);
       } finally {
@@ -72,7 +80,7 @@ export default function FieldOperations({darkMode, language}) {
       }
     }
     check();
-    return ()=>{ac.abort();clearTimeout(timer);};
+    return ()=>{ac.abort();clearTimeout(timer);clearTimeout(expiry);};
   },[plan,approved]);
 
   const fields=[['boundary_clearance_m','Horizontal boundary clearance (m)','حاشیهٔ افقی مرز (متر)'],['home_amsl_m','Home elevation AMSL (m)','ارتفاع پایگاه از سطح دریا'],['altitude_m','Height above home (m)','ارتفاع نسبت به خانه (متر)'],['speed_mps','Flight speed (m/s)','سرعت پرواز'],['endurance_min','Measured endurance (min)','دوام اندازه‌گیری‌شدهٔ باتری (دقیقه)'],['reserve_percent','Battery reserve (%)','ذخیرهٔ باتری (درصد)'],['headwind_mps','Headwind allowance (m/s)','باد مخالف طراحی'],['horizontal_fov_deg','Camera horizontal FOV (°)','زاویهٔ افقی دوربین'],['vertical_fov_deg','Camera vertical FOV (°)','زاویهٔ عمودی دوربین'],['side_overlap','Side overlap (0–1)','همپوشانی جانبی'],['forward_overlap','Forward overlap (0–1)','همپوشانی طولی'],['swap_minutes','Battery swap / rest (min)','تعویض باتری و استراحت (دقیقه)']];
@@ -130,9 +138,16 @@ export default function FieldOperations({darkMode, language}) {
       const p = await (await api('plan',body)).json();
       setTestField(selected);
       setPlan(p);
-      localStorage.setItem('agrivision-boundary',fieldBoundary);
-      localStorage.setItem('agrivision-home',station);
-      localStorage.setItem('agrivision-survey',JSON.stringify(p));
+      try {
+        saveFieldEntries({
+          'agrivision-survey': JSON.stringify(p),
+          'agrivision-boundary': fieldBoundary,
+          'agrivision-home': station,
+        });
+        setLastSurvey(p.inputs);
+      } catch {
+        setError('Plan ready, but browser storage is unavailable or full. Download the route before leaving.');
+      }
     } catch(e) {
       setError(e.message);
     } finally {
@@ -156,8 +171,12 @@ export default function FieldOperations({darkMode, language}) {
   }
   function saveReport(result) {
     setReport(result);
-    localStorage.setItem('agrivision-boundary',boundary);
-    try {localStorage.setItem('agrivision-field-report',JSON.stringify(result));}
+    try {
+      saveFieldEntries({
+        'agrivision-field-report': JSON.stringify(result),
+        'agrivision-boundary': boundary,
+      });
+    }
     catch {setError(t('Map storage is full. Use the GeoJSON download.','حافظهٔ نقشه پر است. فایل GeoJSON را دانلود کن.'));}
   }
 
@@ -235,8 +254,8 @@ export default function FieldOperations({darkMode, language}) {
     </label>
     <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-3 my-4">{fields.map(([key,en,per])=><label className="text-sm" key={key}>{t(en,per)}<input className={control} type="number" step="any" value={values[key]} onChange={e=>{setValues({...values,[key]:e.target.value===''?'':Number(e.target.value)});invalidate();}}/></label>)}</div>
     <button disabled={busy} onClick={()=>generate()} className="rounded-xl bg-emerald-950 text-emerald-50 px-5 py-3 disabled:opacity-50">{busy?t('Working…','در حال محاسبه…'):t('Calculate sorties','محاسبهٔ نوبت‌های پرواز')}</button>
-    {!plan && savedSurvey() && <button type="button" className="mx-3 underline"
-      onClick={() => { const inputs = savedSurvey(); if (inputs) generate(null, inputs); }}>
+    {!plan && lastSurvey && <button type="button" className="mx-3 underline"
+      onClick={() => generate(null, lastSurvey)}>
       {t('Open last survey', 'باز کردن آخرین طرح پرواز')}
     </button>}
     {error&&<p role="alert" className="text-red-600 mt-3 break-words">{error}</p>}

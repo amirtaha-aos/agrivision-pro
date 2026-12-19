@@ -23,7 +23,7 @@ export const mavlinkAPI = {
   },
 
   getStatus: async () => {
-    const response = await axios.get(`${API_CONFIG.MAVLINK_API}/api/connection/status`);
+    const response = await axios.get(`${API_CONFIG.MAVLINK_API}/api/connection/status`, { timeout: 2500 });
     return response.data;
   },
 

@@ -87,3 +87,8 @@ tools/.cloudflare/
 .wrangler/
 deploy/cloudflare/pages/
 deploy/cloudflare/wrangler.production.json
+
+# Local model environment symlink and regenerated sample sidecars
+/backend/venv311
+/backend/test_assets/real_videos/*.jpg
+/backend/test_assets/real_videos/apple-mots-*-labels.json
