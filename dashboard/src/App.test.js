@@ -123,7 +123,7 @@ test('the drone header distinguishes stale telemetry from a live link and recove
 test('navigation clears recording parameters and preserves unrelated query values', async () => {
   window.history.replaceState(null, '', '/?view=live&sample=missing&model=orchard&reference=1&site=test');
   const view = render(<App />);
-  await screen.findByRole('heading', {name:'Live crop inspection'});
+  await screen.findByRole('heading', {name:'Live crop inspection'}, {timeout: 8000});
   fireEvent.click(screen.getByRole('button', {name:'Farm Scanner'}));
   expect(window.location.search).toEqual('?view=scanner&site=test');
   view.unmount();

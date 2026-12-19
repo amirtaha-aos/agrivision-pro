@@ -111,7 +111,7 @@ export default function LiveCropView({ language = 'en', darkMode }) {
         setInstalled(models);
         if (!allowSampleAutoplay.current) return;
         const apple = !requestedDetector && models['orchard-v2'] ? 'orchard-v2' : initialDetector;
-        const soy = !requestedDetector && models['soy-seedlings'] === false ? 'legacy' : initialSoyDetector;
+        const soy = initialSoyDetector;
         setDetector(apple);
         setSoyDetector(soy);
         const first = data.samples.find(s => s.id === initialSample && s.available)
@@ -126,7 +126,7 @@ export default function LiveCropView({ language = 'en', darkMode }) {
         if (initialParams.get('view') === 'live' && initialParams.has('sample')) {
           if ((view === 'seedling' && models[soy] === false) ||
               (first.crop === 'apple' && view === 'crop' && models[apple] === false)) {
-            setError('Requested model is not installed. Choose an available model.');
+            setError('Requested model is not installed. Run start.py --install-models at the local station or select a different method.');
             return;
           }
           setPhase('connecting');
@@ -284,7 +284,7 @@ export default function LiveCropView({ language = 'en', darkMode }) {
       </div>
       {source === 'camera' && <p className="text-sm mb-3">{t('First connect a camera or RTSP feed in Drone Control.','ابتدا دوربین یا RTSP را در بخش کنترل پهپاد متصل کنید.')}</p>}
       {!error && installed[activeDetector] === false &&
-        <p role="alert" className="mb-3">Selected model is not installed. Choose another available model.</p>}
+        <p role="alert" className="mb-3">Selected model is not installed. Run start.py --install-models at the local station or select a different method.</p>}
       {error && <p role="alert" className="mb-3 text-red-600">{error}</p>}
       <div className="grid lg:grid-cols-[minmax(0,3fr)_minmax(220px,1fr)] gap-4">
         <div className="relative rounded-xl overflow-hidden bg-emerald-950 flex items-center justify-center min-h-[180px]">

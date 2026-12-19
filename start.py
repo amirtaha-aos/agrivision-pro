@@ -19,6 +19,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port-offset', type=int, default=0, help='Add this offset to all three local ports')
     parser.add_argument('--no-browser', action='store_true', help='Run without opening a browser window')
+    parser.add_argument('--install-models', action='store_true',
+                        help='Verify and install the public AgriVision model bundle before startup')
     args = parser.parse_args()
     if not 0 <= args.port_offset <= 65535 - 8001:
         parser.error('port offset is outside the available TCP port range')
@@ -41,6 +43,10 @@ def main():
             if probe.connect_ex(('127.0.0.1', port)) == 0:
                 print(f'Port {port} is already in use. Stop the existing {name} terminal before starting again. Dashboard: {url}', flush=True)
                 return 1
+    if args.install_models:
+        result = subprocess.run([str(python), str(ROOT / 'backend/install_models.py')])
+        if result.returncode:
+            return result.returncode
     logs = ROOT / 'logs'
     logs.mkdir(exist_ok=True)
     env = dict(os.environ, BROWSER='none', HOST='127.0.0.1', PORT=str(web_port), PYTHONUNBUFFERED='1',

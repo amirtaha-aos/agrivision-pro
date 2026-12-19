@@ -34,7 +34,7 @@ cd agrivision-pro
 python3.11 -m venv backend/venv311
 backend/venv311/bin/python -m pip install -r backend/requirements.txt
 npm ci --prefix dashboard
-python3.11 start.py
+python3.11 start.py --install-models
 ```
 
 On an Apple Silicon Mac, use a native arm64 Python 3.11 when creating the virtual environment. Check with `python3.11 -c "import platform; print(platform.machine())"`. With Homebrew the native interpreter is usually `/opt/homebrew/bin/python3.11`.
@@ -53,11 +53,10 @@ On macOS and Linux, the launcher starts all three services and stops them with C
 
 ### Models and video samples
 
-Install the [model and evaluation bundle](https://github.com/amirtaha-aos/agrivision-pro/releases/download/v2026.11.28/AgriVision-Pro-Models.tar.gz) from the repository root to enable the custom orchard and soybean detectors and the field-research classifier.
+The first run above downloads the [model and evaluation bundle](https://github.com/amirtaha-aos/agrivision-pro/releases/download/v2026.11.28/AgriVision-Pro-Models.tar.gz), checks its SHA-256 digest and adds missing files. Existing local training results are preserved. For normal starts, run `python3.11 start.py` without the flag. This also starts the dashboard offline without the custom weights. Install the models separately or add optional field footage with these commands.
 
 ```bash
-curl -fLO https://github.com/amirtaha-aos/agrivision-pro/releases/download/v2026.11.28/AgriVision-Pro-Models.tar.gz
-tar -xzf AgriVision-Pro-Models.tar.gz -C backend
+backend/venv311/bin/python backend/install_models.py
 backend/venv311/bin/python backend/fetch_real_videos.py
 ```
 

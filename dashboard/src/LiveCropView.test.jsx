@@ -176,3 +176,24 @@ test('automatically selects the installed orchard model and negotiates JPEG tran
     view.unmount();
   } finally { global.fetch = originalFetch; global.WebSocket = originalSocket; }
 });
+
+test('missing soybean weights never silently switch a plot count to foliage analysis', async () => {
+  const originalFetch = global.fetch, originalSocket = global.WebSocket;
+  const previous = window.location.href;
+  window.history.replaceState(null, '', '?view=live&sample=soybean-seedling-plot');
+  const samples = [{id:'soybean-seedling-plot', title:'Plot', crop:'soybean', available:true}];
+  global.fetch = jest.fn().mockResolvedValue({ok:true, json:async () => ({samples, installed_detectors:{'soy-seedlings':false}})});
+  global.WebSocket = jest.fn();
+  try {
+    render(<LiveCropView />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('--install-models');
+    expect(screen.getByRole('button', {name:'Start inspection'})).toBeDisabled();
+    expect(global.WebSocket).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText('Soybean model'), {target:{value:'legacy'}});
+    expect(screen.getByRole('button', {name:'Start inspection'})).toBeEnabled();
+  } finally {
+    global.fetch = originalFetch;
+    global.WebSocket = originalSocket;
+    window.history.replaceState(null, '', previous);
+  }
+});
