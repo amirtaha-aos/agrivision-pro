@@ -1,4 +1,6 @@
 import asyncio
+import json
+from tempfile import TemporaryDirectory
 import math
 import time
 import unittest
@@ -284,8 +286,29 @@ class ImageProcessingHeavyTests(unittest.TestCase):
 
         self.assertGreaterEqual(usable, 3, "Most real orchard samples should trigger aerial health mode")
 
+    def test_missing_or_invalid_calibration_keeps_offline_defaults_unloaded(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "orchard.json"
+            bad_weights = {**AerialOrchardAnalyzer.DEFAULT_PROFILE, "signal_weights": []}
+            for data in (None, b"{", b"[]", b"{}", b"\xff", json.dumps(bad_weights).encode(),
+                         json.dumps(dict(AerialOrchardAnalyzer.DEFAULT_PROFILE, health_bias=float("nan"))).encode()):
+                with self.subTest(data=data):
+                    if data is not None:
+                        path.write_bytes(data)
+                    analyzer = AerialOrchardAnalyzer(str(path))
+                    self.assertFalse(analyzer.model_info["loaded"])
+                    self.assertIsNone(analyzer.model_info["path"])
+                    self.assertEqual(analyzer.profile, AerialOrchardAnalyzer.DEFAULT_PROFILE)
+
     def test_aerial_orchard_profile_model_is_loaded(self):
-        analyzer = AerialOrchardAnalyzer()
+        # Exercise the offline loader independently of any locally installed weights.
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "orchard.json"
+            path.write_text(json.dumps(dict(AerialOrchardAnalyzer.DEFAULT_PROFILE,
+                                            training_source="offline-test", health_bias=53.0)))
+            analyzer = AerialOrchardAnalyzer(str(path))
+        self.assertEqual(analyzer.model_info["training_source"], "offline-test")
+        self.assertEqual(analyzer.profile["health_bias"], 53.0)
         image = synthetic_high_altitude_orchard(disease="black_rot_or_necrosis", severity=0.7, seed=9150)
         _, result = analyzer.analyze(image)
 

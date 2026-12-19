@@ -1106,33 +1106,39 @@ class AerialOrchardAnalyzer:
 
     def __init__(self, profile_path: Optional[str] = None):
         self.profile_path = Path(profile_path) if profile_path else Path(__file__).parent / "models" / "aerial_orchard_health_profile.json"
-        self.profile = self._load_profile(self.profile_path)
+        self.profile, loaded = self._load_profile(self.profile_path)
         self.model_info = {
-            "loaded": self.profile_path.exists(),
-            "path": str(self.profile_path) if self.profile_path.exists() else None,
+            "loaded": loaded,
+            "path": str(self.profile_path) if loaded else None,
             "version": self.profile.get("version"),
             "model_type": self.profile.get("model_type"),
             "training_source": self.profile.get("training_source")
         }
 
-    def _load_profile(self, profile_path: Path) -> Dict:
-        profile = json.loads(json.dumps(self.DEFAULT_PROFILE))
-        if not profile_path.exists():
-            return profile
+    def _load_profile(self, profile_path: Path) -> Tuple[Dict, bool]:
+        # A partial or unreadable calibration must never look like a loaded model.
+        defaults = json.loads(json.dumps(self.DEFAULT_PROFILE))
+        if not profile_path.is_file():
+            return defaults, False
         try:
-            loaded = json.loads(profile_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            print(f"⚠ Failed to load aerial orchard profile: {exc}")
-            return profile
-        return self._deep_update(profile, loaded)
+            values = json.loads(profile_path.read_text(encoding="utf-8"))
+            if not isinstance(values, dict) or values.get("model_type") != defaults["model_type"]:
+                return defaults, False
+            if not self._valid_calibration(values, defaults):
+                return defaults, False
+        except (OSError, ValueError, OverflowError):
+            return defaults, False
+        return values, True
 
-    def _deep_update(self, base: Dict, incoming: Dict) -> Dict:
-        for key, value in incoming.items():
-            if isinstance(value, dict) and isinstance(base.get(key), dict):
-                base[key] = self._deep_update(base[key], value)
-            else:
-                base[key] = value
-        return base
+    @classmethod
+    def _valid_calibration(cls, values, schema):
+        if isinstance(schema, dict):
+            return isinstance(values, dict) and all(
+                cls._valid_calibration(values.get(key), expected) for key, expected in schema.items()
+            )
+        if isinstance(schema, str):
+            return isinstance(values, str) and bool(values.strip())
+        return type(values) in (float, int) and math.isfinite(values)
 
     def analyze(self, frame: np.ndarray) -> Tuple[np.ndarray, Dict]:
         original_h, original_w = frame.shape[:2]
